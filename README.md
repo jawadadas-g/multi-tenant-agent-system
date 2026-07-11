@@ -19,16 +19,19 @@ The entire demo surface is: your **terminal** + the **Temporal UI** (http://loca
 ## How it works
 
 ```
- npm run demo (client)                 npm run worker (Temporal worker)
- ───────────────────────               ─────────────────────────────────
-   start workflow  ─────────────────►  agentRun WORKFLOW  (deterministic)
-   poll getState query  ◄───────────     │  loop (max 10):
-   print progress                        │    callClaude   ──► ACTIVITY ─► Anthropic + Langfuse generation
-   on approval gate:                     │    executeTool  ──► ACTIVITY ─► mock tool + Langfuse span
-     prompt y/n, send  ─── signal ─────► │    launch_campaign? → wait on approvalDecision signal (no timeout)
-       approvalDecision                  │  finalizeTrace  ──► ACTIVITY
+ npm run demo [-- --tenant <id>]       npm run worker (Temporal worker)
+ ──────────────────────────────        ─────────────────────────────────
+   start workflow(task, tenantId) ───► agentRun WORKFLOW  (deterministic)
+   poll getState query  ◄──────────      │  loop (max 10):
+   print progress + status               │    callClaude   ──► ACTIVITY ─► Anthropic (+ prompt cache) + Langfuse generation
+   at gate: show pending                 │    executeTool  ──► ACTIVITY ─► per-tenant tool + Langfuse span
+     proposals (a list),                 │    launch_campaign(s)? → queue as pending, wait on
+     prompt y/n, send  ─── signal ─────► │       approvalDecision signal(s)  (no timeout, oldest-first)
+       approvalDecision                  │  finalize ──► ACTIVITY
                                          ▼
                               Temporal server (persists to temporal.db)
+
+ terminal status:  completed  |  capped (hit iteration cap, no answer)  |  failed (activity gave up)
 ```
 
 **Why this shape?** Temporal workflows must be **deterministic** so they can be
@@ -42,9 +45,10 @@ Langfuse trace tree for one run (trace id = Temporal workflow id):
 
 ```
 trace  supplier-agent-run   [tag: tenant:acme-energy]
- ├─ generation  claude-call-1        (input msgs, output, tokens, cost)
+ ├─ generation  claude-call-1   (input msgs, output; usageDetails: input/output +
+ │                               cache_read_input_tokens/cache_creation_input_tokens; costDetails)
  ├─ span        tool:list_products
- ├─ generation  claude-call-2
+ ├─ generation  claude-call-2   (cache_read_input_tokens > 0 from iteration 2 on)
  ├─ span        tool:launch_campaign   (only after human approval)
  └─ generation  claude-call-3
 ```
@@ -123,11 +127,15 @@ npm run infra:up
 npm run worker
 
 # Terminal 3 — trigger a run and watch it
-npm run demo
+npm run demo                          # tenant acme-energy (default)
+# or point it at another tenant's catalog:
+npm run demo -- --tenant gulf-fuels
 ```
 
-When the demo reaches the approval gate it prints the proposed campaign and asks
-`Approve this campaign launch? (y/n)`. Type `y` to launch, `n` to reject.
+When the demo reaches the approval gate it lists the pending campaign
+proposal(s) and asks `Approve "<name>"? (y/n)`. Type `y` to launch, `n` to
+reject. If the model proposes several launches in one turn, you decide them
+oldest-first (each answer applies to the oldest pending proposal).
 
 **Backup approval (from any terminal):**
 
@@ -145,8 +153,11 @@ Shut infrastructure down with `npm run infra:down`.
 1. **Set the stage.** "This is a supplier's AI agent on our marketplace. It runs
    as a *durable Temporal workflow* and every step is *traced in Langfuse*."
 
-2. **Terminal 3:** `npm run demo`. Narrate the streaming progress:
-   `calling_model → running_tool (list_products) → …`.
+2. **Terminal 3:** `npm run demo` (or `npm run demo -- --tenant gulf-fuels` to
+   show a different tenant's catalog). Narrate the streaming progress and the
+   live `status` line: `calling_model → running_tool (list_products) →
+   awaiting_approval → … → completed`. (Other terminal statuses: `capped` if it
+   hits the 10-iteration cap without an answer, `failed` if an activity gives up.)
 
 3. **Temporal UI (http://localhost:8233).** Open the running workflow (the demo
    prints its direct link). Show the **Event History** — each `ActivityTaskScheduled/
@@ -155,7 +166,7 @@ Shut infrastructure down with `npm run infra:down`.
 
 4. **The approval gate.** The demo prints a highlighted box:
    ```
-   ⚠  HUMAN APPROVAL REQUIRED — launch_campaign
+   ⚠  HUMAN APPROVAL REQUIRED — 1 pending launch(es)
    ```
    In the Temporal UI the workflow is **Running** but parked on a signal — it will
    wait forever, durably, with no polling and no wasted compute. This is the
@@ -170,11 +181,15 @@ Shut infrastructure down with `npm run infra:down`.
 7. **Langfuse (http://localhost:3000).** Open **Tracing → Traces**. Open the trace
    whose name is `supplier-agent-run` (id == the workflow id). Show:
    - The **tree**: `generation` per Claude call, `span` per tool call.
-   - Click a **generation**: full input messages, the model's output, **token
-     usage and cost**.
+   - Click a **generation**: full input messages, the model's output, and
+     **usage/cost** — including `cache_read_input_tokens` and
+     `cache_creation_input_tokens`. From `claude-call-2` on, cache reads are
+     non-zero (the stable tools+system prefix is served from cache at ~0.1x).
    - Click the `tool:launch_campaign` **span**: the exact arguments the human
      approved and the result.
-   - The `tenant:acme-energy` **tag** / metadata (multi-tenant attribution).
+   - The `tenant:<id>` **tag** / metadata (per-tenant attribution). Run once per
+     tenant (`--tenant acme-energy`, `--tenant gulf-fuels`) and compare the
+     `tool:list_products` span outputs — each shows that tenant's distinct catalog.
 
 ---
 
@@ -190,8 +205,15 @@ The clearest, most reliable version uses the **approval gate** as the pause poin
 3. Restart the worker: `npm run worker`.
 4. Now approve: `npm run approve` (or answer `y` in Terminal 3).
 5. The run **continues from exactly where it paused** — it launches the campaign
-   and finishes. Nothing was lost, and the earlier Claude calls were **not**
-   re-charged (their results are in history).
+   and finishes. Nothing was lost, and already-recorded Claude calls are **not**
+   re-run (their results are in history).
+
+> **Accepted trade-off (item 1 / `callClaude`):** Temporal activities are
+> at-least-once, so in the narrow window where a `callClaude` succeeds but the
+> worker dies *before* Temporal records its result, the retry re-invokes and
+> re-bills that one LLM call. We accept that here (the alternative,
+> `maximumAttempts: 1`, would instead risk discarding a completed call on any
+> transient worker blip).
 
 Why it works: the loop, the conversation history, and the approval wait are all
 **workflow state**, persisted by Temporal. The worker is stateless — killing it
@@ -207,9 +229,10 @@ launch is exactly-once (same campaign id), not a double-launch.
 ```
 src/
   config.ts                 env loading + config (imported first everywhere)
+  tenants.ts                per-tenant data registry (acme-energy, gulf-fuels) via getTenant()
   shared/types.ts           dependency-free types + constants (safe for workflow)
   agent/loop.ts             Anthropic call (one turn) + system prompt + tool schemas
-  tools/index.ts            mock supplier-portal API (list_products, get_campaign_stats, launch_campaign)
+  tools/index.ts            per-tenant mock portal API (list_products, get_campaign_stats, launch_campaign)
   observability/langfuse.ts Langfuse trace / generation / span helpers
   activities.ts             Temporal activities = the only non-deterministic code
   workflows/
@@ -224,6 +247,36 @@ scripts/
   infra-up.ps1 / infra-down.ps1
 infra/langfuse/             cloned Langfuse repo + docker compose (gitignored)
 ```
+
+---
+
+## Multi-tenancy in this demo
+
+The repo is called *multi-tenant*-agent-system, so tenancy is real at the layer
+that matters for the demo — not just a label.
+
+**Implemented**
+- **Per-tenant data resolution at the tool layer.** `src/tenants.ts` is a
+  hardcoded registry of two tenants — `acme-energy` (LPG / diesel / EV) and
+  `gulf-fuels` (road/marine/aviation fuel + solar/storage) — each with its own
+  product catalog and campaign history. `executeTool` resolves data **only**
+  through `getTenant(tenantId)`; there is no code path by which one tenant's
+  tool call can read another tenant's data. An unknown tenant fails fast with a
+  **non-retryable** error, so the run ends `failed` rather than silently wrong.
+- **Tenant carried end-to-end.** `tenantId` flows workflow → activity → tool and
+  appears on every Langfuse trace as metadata + a `tenant:<id>` tag, so traces
+  are attributable per tenant.
+- **Runtime tenant selection.** `npm run demo -- --tenant gulf-fuels` (default
+  `acme-energy`).
+
+**Deliberately NOT implemented — that's the production phase**
+- **No authentication / authorization.** Nothing proves the caller may act as
+  that tenant; `tenantId` is trusted input.
+- **No per-tenant credential vault.** One Anthropic key + one Langfuse project
+  serve all tenants.
+- **No database / row-level security.** Data is an in-memory registry, not a
+  store with RLS. Real isolation would enforce the boundary in the datastore,
+  not only in application code.
 
 ---
 

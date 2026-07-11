@@ -32,10 +32,13 @@ import type {
   FinalizeTraceInput,
 } from '../shared/types';
 
-// Sonnet 4.6 list price, used to attach cost to each generation so it shows up
-// in Langfuse even though the self-hosted price table may not know this model.
+// Sonnet 4.6 list price ($/1M tokens), attached to each generation so cost shows
+// in Langfuse even if the self-hosted price table doesn't know this model.
+// Prompt cache: reads bill ~0.1x input, writes (creation) ~1.25x input.
 const INPUT_USD_PER_MTOK = 3.0;
 const OUTPUT_USD_PER_MTOK = 15.0;
+const CACHE_READ_USD_PER_MTOK = 0.3;
+const CACHE_WRITE_USD_PER_MTOK = 3.75;
 
 let client: Langfuse | null | undefined;
 function getClient(): Langfuse | null {
@@ -86,12 +89,15 @@ export function logGeneration(args: {
   model: string;
   inputMessages: ChatMessage[];
   outputContent: ContentBlockLike[];
-  usage: { inputTokens: number; outputTokens: number };
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    cacheCreationTokens: number;
+  };
 }): Promise<void> {
   return bestEffort('logGeneration', (lf) => {
-    const inputCost = (args.usage.inputTokens / 1_000_000) * INPUT_USD_PER_MTOK;
-    const outputCost = (args.usage.outputTokens / 1_000_000) * OUTPUT_USD_PER_MTOK;
-
+    const u = args.usage;
     const trace = lf.trace({ id: args.workflowId }); // reference existing trace by id
     const generation = trace.generation({
       name: `claude-call-${args.iteration}`,
@@ -102,14 +108,19 @@ export function logGeneration(args: {
     });
     generation.end({
       output: args.outputContent,
-      usage: {
-        input: args.usage.inputTokens,
-        output: args.usage.outputTokens,
-        total: args.usage.inputTokens + args.usage.outputTokens,
-        unit: 'TOKENS',
-        inputCost,
-        outputCost,
-        totalCost: inputCost + outputCost,
+      // Per-category token counts incl. prompt-cache read/write, so cache
+      // savings are visible directly in the trace; costDetails mirrors it.
+      usageDetails: {
+        input: u.inputTokens,
+        output: u.outputTokens,
+        cache_read_input_tokens: u.cacheReadTokens,
+        cache_creation_input_tokens: u.cacheCreationTokens,
+      },
+      costDetails: {
+        input: (u.inputTokens / 1_000_000) * INPUT_USD_PER_MTOK,
+        output: (u.outputTokens / 1_000_000) * OUTPUT_USD_PER_MTOK,
+        cache_read_input_tokens: (u.cacheReadTokens / 1_000_000) * CACHE_READ_USD_PER_MTOK,
+        cache_creation_input_tokens: (u.cacheCreationTokens / 1_000_000) * CACHE_WRITE_USD_PER_MTOK,
       },
     });
   });
@@ -133,8 +144,8 @@ export function logToolSpan(args: {
   });
 }
 
-export function finalizeTrace({ workflowId, finalAnswer }: FinalizeTraceInput): Promise<void> {
+export function finalizeTrace({ workflowId, finalAnswer, error }: FinalizeTraceInput): Promise<void> {
   return bestEffort('finalizeTrace', (lf) => {
-    lf.trace({ id: workflowId, output: { finalAnswer } });
+    lf.trace({ id: workflowId, output: error !== undefined ? { error } : { finalAnswer } });
   });
 }

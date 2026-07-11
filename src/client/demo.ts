@@ -18,11 +18,22 @@ import { stdin as input, stdout as output } from 'node:process';
 import { TASK_QUEUE, TEMPORAL_ADDRESS } from '../config';
 import { getStateQuery, approvalSignal } from '../workflows/signals';
 import { writeLastRunId } from './shared';
+import { TENANT_IDS } from '../tenants';
 import type { AgentRunState } from '../shared/types';
 
 const TASK =
   'Analyze my product performance, identify slow-moving products, and launch a promotional campaign for them with an appropriate discount.';
-const TENANT_ID = 'acme-energy';
+
+/** Optional `--tenant <id>` (or `--tenant=<id>`); defaults to acme-energy. */
+function parseTenant(): string {
+  const argv = process.argv.slice(2);
+  const flagIdx = argv.indexOf('--tenant');
+  if (flagIdx >= 0 && argv[flagIdx + 1]) return argv[flagIdx + 1];
+  const eq = argv.find((a) => a.startsWith('--tenant='));
+  if (eq) return eq.slice('--tenant='.length);
+  return 'acme-energy';
+}
+const TENANT_ID = parseTenant();
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -34,6 +45,11 @@ function box(title: string, lines: string[]): string {
 }
 
 async function main(): Promise<void> {
+  if (!TENANT_IDS.includes(TENANT_ID)) {
+    console.error(`❌ Unknown tenant "${TENANT_ID}". Known tenants: ${TENANT_IDS.join(', ')}.`);
+    process.exit(1);
+  }
+
   const connection = await Connection.connect({ address: TEMPORAL_ADDRESS });
   const client = new Client({ connection });
 
@@ -58,7 +74,9 @@ async function main(): Promise<void> {
 
   let printedEvents = 0;
   let lastStatus = '';
-  let approvalHandled = false;
+  // Tracks the oldest pending proposal we've already prompted for, so multiple
+  // proposals get prompted one-by-one (oldest first) and a new gate re-prompts.
+  let lastPromptedToolUseId = '';
 
   for (;;) {
     let state: AgentRunState;
@@ -80,26 +98,23 @@ async function main(): Promise<void> {
       lastStatus = state.status;
     }
 
-    if (state.status !== 'awaiting_approval') {
-      approvalHandled = false; // reset so repeat gates re-prompt
-    }
-
-    if (state.status === 'awaiting_approval' && state.pendingProposal && !approvalHandled) {
-      approvalHandled = true;
-      const p = state.pendingProposal;
-      console.log(
-        '\n' +
-          box('⚠  HUMAN APPROVAL REQUIRED — launch_campaign', [
-            `Campaign : ${p.name}`,
-            `Discount : ${p.discount_pct}%`,
-            `Products : ${p.product_ids.join(', ')}`,
-          ]) +
-          '\n',
+    const pending = state.pendingProposals;
+    if (pending.length === 0) {
+      lastPromptedToolUseId = ''; // reset so a future gate re-prompts
+    } else if (pending[0].toolUseId !== lastPromptedToolUseId) {
+      // A new oldest proposal to decide. Show ALL pending; the decision (prompt
+      // here, or `npm run approve`/`reject`) applies to the oldest (→ marker).
+      const oldest = pending[0];
+      lastPromptedToolUseId = oldest.toolUseId;
+      const lines = pending.map(
+        (p, i) => `${i === 0 ? '→' : ' '} ${p.name} — ${p.discount_pct}% off  [${p.product_ids.join(', ')}]`,
       );
+      lines.push('', `Deciding now (oldest): "${oldest.name}"`);
+      console.log('\n' + box(`⚠  HUMAN APPROVAL REQUIRED — ${pending.length} pending launch(es)`, lines) + '\n');
 
       if (interactive) {
         const rl = readline.createInterface({ input, output });
-        const ans = (await rl.question('Approve this campaign launch? (y/n) ')).trim().toLowerCase();
+        const ans = (await rl.question(`Approve "${oldest.name}"? (y/n) `)).trim().toLowerCase();
         rl.close();
         const approved = ans === 'y' || ans === 'yes';
         await handle.signal(
@@ -108,12 +123,29 @@ async function main(): Promise<void> {
         );
         console.log(approved ? '\n✅ Approved — resuming agent…\n' : '\n🛑 Rejected — agent will respond gracefully…\n');
       } else {
-        console.log('Waiting for `npm run approve` or `npm run reject` …\n');
+        console.log('Waiting for `npm run approve` / `npm run reject` (applies to the oldest) …\n');
       }
     }
 
     if (state.status === 'completed') {
       console.log('\n' + box('🏁 FINAL ANSWER', (state.finalAnswer ?? '(none)').split('\n')) + '\n');
+      break;
+    }
+    if (state.status === 'capped') {
+      console.log(
+        '\n⚠️  ' +
+          box('⚠  RUN CAPPED — hit the iteration limit, no final answer', (state.finalAnswer ?? '(none)').split('\n')) +
+          '\n',
+      );
+      break;
+    }
+    if (state.status === 'failed') {
+      const failEvent = [...state.events].reverse().find((e) => e.type === 'failed');
+      console.log(
+        '\n❌  ' +
+          box('❌ RUN FAILED', [failEvent?.detail ?? 'An activity failed after exhausting retries. Check the worker logs.']) +
+          '\n',
+      );
       break;
     }
 

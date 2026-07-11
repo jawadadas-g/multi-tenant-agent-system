@@ -33,7 +33,14 @@ export interface ChatMessage {
 export interface ModelTurn {
   content: ContentBlockLike[];
   stopReason: string | null;
-  usage: { inputTokens: number; outputTokens: number };
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    // Prompt-cache accounting (Anthropic): cache_read is ~0.1x price,
+    // cache_creation ~1.25x. Surfaced in the Langfuse generation.
+    cacheReadTokens: number;
+    cacheCreationTokens: number;
+  };
 }
 
 /** Arguments for the HIGH-RISK, approval-gated launch_campaign tool. */
@@ -42,6 +49,11 @@ export interface LaunchCampaignInput {
   discount_pct: number;
   product_ids: string[];
 }
+
+/** A queued launch proposal awaiting human approval. Carries its tool_use id so
+ *  a decision can be matched back to the right tool_result. Claude can emit
+ *  several launch_campaign blocks in one turn, so proposals are a list. */
+export type PendingProposal = LaunchCampaignInput & { toolUseId: string };
 
 /** The human decision delivered via the `approvalDecision` signal. */
 export interface ApprovalDecision {
@@ -62,12 +74,16 @@ export interface AgentRunState {
     | 'calling_model'
     | 'running_tool'
     | 'awaiting_approval'
-    | 'completed';
+    | 'completed'
+    // 'capped'  = hit MAX_ITERATIONS without a final answer (not a clean finish)
+    // 'failed'  = an activity exhausted retries; the run threw
+    | 'capped'
+    | 'failed';
   iteration: number;
   tenantId: string;
   task: string;
   events: AgentEvent[];
-  pendingProposal: LaunchCampaignInput | null;
+  pendingProposals: PendingProposal[];
   finalAnswer: string | null;
 }
 
@@ -109,5 +125,7 @@ export interface ExecuteToolResult {
 
 export interface FinalizeTraceInput {
   workflowId: string;
-  finalAnswer: string;
+  finalAnswer?: string;
+  // Set on the failure path; recorded as the trace output instead of an answer.
+  error?: string;
 }

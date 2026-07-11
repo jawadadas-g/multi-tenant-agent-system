@@ -8,6 +8,7 @@
  */
 import type Anthropic from '@anthropic-ai/sdk';
 import type { LaunchCampaignInput } from '../shared/types';
+import { getTenant } from '../tenants';
 
 const SLOW_API_DELAY_MS = 1000;
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -51,35 +52,8 @@ export const TOOL_SCHEMAS: Anthropic.Tool[] = [
       required: ['name', 'discount_pct', 'product_ids'],
       additionalProperties: false,
     },
-  },
-];
-
-// --- Hardcoded, realistic energy-marketplace catalog ---
-// Two products (the EV chargers) are clearly slow-moving: high stock, tiny sales.
-const PRODUCTS = [
-  { id: 'lpg-12kg', name: 'LPG Cylinder 12kg', category: 'LPG', price_usd: 24.0, stock: 320, units_sold_30d: 610 },
-  { id: 'lpg-45kg', name: 'LPG Cylinder 45kg', category: 'LPG', price_usd: 78.0, stock: 140, units_sold_30d: 190 },
-  { id: 'diesel-1l', name: 'Automotive Diesel (per litre)', category: 'Fuel', price_usd: 1.45, stock: 50000, units_sold_30d: 41200 },
-  { id: 'ev-ac-7kw', name: 'EV Charger — AC Type 2 (7kW)', category: 'EV', price_usd: 640.0, stock: 210, units_sold_30d: 8 },
-  { id: 'ev-dc-50kw', name: 'EV Charger — DC Fast (50kW)', category: 'EV', price_usd: 12800.0, stock: 34, units_sold_30d: 1 },
-];
-
-const CAMPAIGNS = [
-  {
-    id: 'camp-2025-spring-lpg',
-    name: 'Spring LPG Refill Push',
-    discount_pct: 10,
-    products: ['lpg-12kg'],
-    revenue_uplift_pct: 18,
-    units_delta: 240,
-  },
-  {
-    id: 'camp-2025-ev-intro',
-    name: 'EV Charger Introduction',
-    discount_pct: 5,
-    products: ['ev-ac-7kw', 'ev-dc-50kw'],
-    revenue_uplift_pct: 3,
-    units_delta: 4,
+    // Cache breakpoint on the last tool -> the whole tools prefix is cached.
+    cache_control: { type: 'ephemeral' },
   },
 ];
 
@@ -95,23 +69,29 @@ function campaignIdFor(idempotencyKey: string): string {
 }
 
 /**
- * Execute a tool by name and return its result as a JSON string (the shape
- * Claude expects inside a tool_result block). `idempotencyKey` is only used by
- * side-effecting tools (launch_campaign); read-only tools ignore it.
+ * Execute a tool by name for a specific tenant, returning its result as a JSON
+ * string (the shape Claude expects inside a tool_result block).
+ *
+ * TENANCY: ALL data is resolved through getTenant(tenantId) — there is no path
+ * that reads another tenant's catalog or campaigns, and an unknown tenant fails
+ * fast (non-retryable). `idempotencyKey` is only used by the side-effecting
+ * launch_campaign; read-only tools ignore it.
  */
 export async function executeTool(
   name: string,
   input: Record<string, unknown>,
+  tenantId: string,
   idempotencyKey: string,
 ): Promise<string> {
+  const tenant = getTenant(tenantId); // validates tenant + scopes every read below
   await delay(SLOW_API_DELAY_MS); // simulate a slow supplier-portal backend
 
   switch (name) {
     case 'list_products':
-      return JSON.stringify({ products: PRODUCTS }, null, 2);
+      return JSON.stringify({ tenant: tenant.id, products: tenant.products }, null, 2);
 
     case 'get_campaign_stats':
-      return JSON.stringify({ campaigns: CAMPAIGNS }, null, 2);
+      return JSON.stringify({ tenant: tenant.id, campaigns: tenant.campaigns }, null, 2);
 
     case 'launch_campaign': {
       const args = input as unknown as LaunchCampaignInput;
@@ -119,12 +99,13 @@ export async function executeTool(
       return JSON.stringify(
         {
           status: 'launched',
+          tenant: tenant.id,
           campaign_id: campaignId,
           name: args.name,
           discount_pct: args.discount_pct,
           product_ids: args.product_ids,
           live_at: 'immediately',
-          note: 'Campaign is now live on the marketplace.',
+          note: `Campaign is now live on the marketplace for ${tenant.displayName}.`,
         },
         null,
         2,
