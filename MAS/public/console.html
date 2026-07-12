@@ -173,6 +173,25 @@
   }
   .taintstrip b { color: var(--taint); }
 
+  /* ---- Tools-used summary (surfaces tool activity in the header) ---- */
+  .toolsused { display: flex; align-items: center; gap: 10px; margin: 14px 0 2px; flex-wrap: wrap; }
+  .toolsused > .eyebrow { flex: 0 0 auto; }
+  .toolsused .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .toolsused .none { color: var(--faint); font-size: 12px; font-family: var(--mono); }
+  .toolchip {
+    font-family: var(--mono); font-size: 11.5px; padding: 3px 9px; border-radius: 6px;
+    border: 1px solid var(--line); background: var(--raised); color: var(--ink);
+    display: inline-flex; gap: 6px; align-items: center;
+  }
+  .toolchip .tdot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+  .toolchip.ok { border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
+  .toolchip.ok .tdot { background: var(--ok); }
+  .toolchip.bad { border-color: color-mix(in srgb, var(--error) 55%, transparent); color: var(--error); }
+  .toolchip.bad .tdot { background: var(--error); }
+  .toolchip.rej { border-color: color-mix(in srgb, var(--accent) 55%, transparent); color: var(--accent); }
+  .toolchip.rej .tdot { background: var(--accent); }
+  .toolchip b { color: var(--muted); font-weight: 700; }
+
   /* ---- Timeline (the run trace) ---- */
   .trace { margin-top: 10px; }
   .ev { display: grid; grid-template-columns: 26px 1fr; gap: 10px; padding: 6px 0; animation: slidein .22s ease; }
@@ -549,6 +568,23 @@ function renderEvent(e) {
   }
   return '';
 }
+// Aggregate tool activity for the header summary: per tool, how many calls and
+// whether any didn't finish 'ok' (error/denied) or were rejected at the gate.
+function toolUsage(evs) {
+  const outcomeByUse = new Map();
+  for (const e of evs) if (e.type === 'agent.tool_result') outcomeByUse.set(e.content && e.content.tool_use_id, (e.content && e.content.outcome) || 'ok');
+  const byTool = new Map();
+  for (const e of evs) {
+    if (e.type !== 'agent.tool_use') continue;
+    const name = (e.content && e.content.tool_name) || '?';
+    const oc = outcomeByUse.get(e.content && e.content.tool_use_id);
+    const u = byTool.get(name) || { count: 0, bad: 0, rejected: 0 };
+    u.count++;
+    if (oc && oc !== 'ok') { if (oc === 'rejected') u.rejected++; else u.bad++; }
+    byTool.set(name, u);
+  }
+  return byTool;
+}
 function row(cls, lab, bodyHtml) {
   return '<div class="ev ' + cls + '"><div class="gutter"><span class="mark"></span></div>' +
     '<div><div class="lab">' + lab + '</div>' + (bodyHtml ? '<div class="body">' + bodyHtml + '</div>' : '') + '</div></div>';
@@ -568,10 +604,23 @@ function renderLive(note) {
   let html = '<div class="panel">';
   html += '<div class="runhead">';
   html += '<span class="status ' + statusCls + '"><span class="dot"></span>' + esc(run.status) + '</span>';
-  html += '<span class="eyebrow">' + esc(run.agent_name || '') + '</span>';
+  html += '<span class="eyebrow">agent · ' + esc(run.agent_name || '') + '</span>';
   if (run.tainted) html += '<span class="badge taint">tainted</span>';
   if (note) html += '<span style="color:var(--error);font-size:12px">' + esc(note) + '</span>';
   html += '</div>';
+
+  // Tools used — surface tool activity in the header, not just in the trace.
+  const usage = toolUsage(evs);
+  if (usage.size) {
+    html += '<div class="toolsused"><span class="eyebrow">Tools used</span><div class="chips">';
+    for (const [name, u] of usage) {
+      const cls = u.bad ? 'bad' : u.rejected ? 'rej' : 'ok';
+      html += '<span class="toolchip ' + cls + '"><span class="tdot"></span>' + esc(name) + (u.count > 1 ? ' <b>×' + u.count + '</b>' : '') + '</span>';
+    }
+    html += '</div></div>';
+  } else if (RUN.ended) {
+    html += '<div class="toolsused"><span class="eyebrow">Tools used</span><span class="none">none — answered directly</span></div>';
+  }
 
   if (run.tainted) {
     html += '<div class="taintstrip"><span>⚠</span><div><b>External content ingested.</b> This run has read untrusted web pages. Scrutinize any proposal below for instructions that may have been injected into that content.</div></div>';
