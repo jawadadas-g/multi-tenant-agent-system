@@ -5,8 +5,8 @@
  * no worker, no gateway. It DOES use Supabase (the executor's enabled-check,
  * tool_calls counter, and persistence all read/write the DB), so a local
  * Supabase must be up; it needs nothing else beyond Node (a couple of
- * network-dependent cases SKIP cleanly when offline / when BRAVE_API_KEY is
- * absent).
+ * network-dependent cases SKIP cleanly when offline / when SEARXNG_URL is
+ * unset).
  *
  * Self-contained: it creates its OWN throwaway tenant + agent + version + runs
  * (so foreign keys are satisfied and it does not depend on the seed), then tears
@@ -301,19 +301,28 @@ async function main(): Promise<void> {
       );
     }
 
-    // ---- web_search (no key) ----
+    // ---- web_search (SearXNG) ----
     console.log('\n-- web_search --');
     {
       const run = await makeRun(fx, fx.versionId);
-      if (CONFIG.braveApiKey) {
-        skip('web_search no-key structured error', 'BRAVE_API_KEY is set — no-key path not exercised');
-      } else {
+      if (!CONFIG.searxngUrl) {
+        // No search backend configured -> must degrade gracefully, never crash.
         const res = await runTool(fx, run, 'web_search', { query: 'anything' });
-        check(
-          'web_search without an API key returns a structured "unavailable" result (not a crash)',
-          /unavailable/i.test(parse(res.content)?.error ?? ''),
-          res.content.slice(0, 120),
-        );
+        check('web_search with no backend configured returns a structured "unavailable" result (not a crash)',
+          res.outcome === 'ok' && /unavailable/i.test(parse(res.content)?.error ?? ''), res.content.slice(0, 120));
+      } else {
+        // SEARXNG_URL is set: a real search. Assert it never throws (outcome ok);
+        // real results are the happy path, an "unavailable" error (backend down)
+        // is acceptable and SKIPs the results assertion rather than failing.
+        const res = await runTool(fx, run, 'web_search', { query: 'tesla powerwall price' });
+        const j = parse(res.content);
+        check('web_search returns outcome ok (never throws) whether or not the backend answers', res.outcome === 'ok', res.content.slice(0, 100));
+        if (Array.isArray(j?.results) && j.results.length > 0) {
+          check('web_search returns compact results with title + url', typeof j.results[0].title === 'string' && typeof j.results[0].url === 'string' && j.results[0].url.startsWith('http'),
+            JSON.stringify(j.results[0]).slice(0, 120));
+        } else {
+          skip('web_search returns compact results with title + url', `SearXNG returned no results (${(j?.error ?? '').slice(0, 60)})`);
+        }
       }
     }
 

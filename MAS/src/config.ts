@@ -41,10 +41,11 @@ export const CONFIG = {
   // Default IANA timezone for the get_current_datetime platform tool when the
   // caller does not specify one. Env-overridable.
   defaultTimezone: process.env.DEFAULT_TIMEZONE ?? 'Asia/Riyadh',
-  // Brave Search API key for the web_search platform tool. OPTIONAL: the
-  // platform runs fine without it — web_search then returns a structured
-  // "search unavailable" result instead of crashing.
-  braveApiKey: process.env.BRAVE_API_KEY ?? '',
+  // Base URL of the self-hosted SearXNG instance backing the web_search tool
+  // (see infra/searxng). OPTIONAL: unset -> web_search returns a structured
+  // "search unavailable" result instead of crashing. Local infra runs it on
+  // :8888 (set SEARXNG_URL=http://localhost:8888 in .env to enable search).
+  searxngUrl: process.env.SEARXNG_URL ?? '',
 } as const;
 
 export const TASK_QUEUE = CONFIG.taskQueue;

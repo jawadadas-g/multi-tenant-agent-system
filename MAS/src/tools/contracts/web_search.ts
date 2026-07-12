@@ -1,10 +1,10 @@
 import type { ToolContract } from './types';
 
-/** Platform tool: web search via the Brave Search API. Read, but EXTERNAL and
- *  metered — costWeight 2 and budgetGroup 'web' so it draws from the shared web
+/** Platform tool: web search via a self-hosted SearXNG instance. Read, but
+ *  EXTERNAL — costWeight 2 and budgetGroup 'web' so it draws from the shared web
  *  budget, and taints:true because the snippets are untrusted external content.
- *  Backend-independent (always registered); returns a structured
- *  "unavailable" result when no API key is configured. */
+ *  Backend-independent (always registered); returns a structured "unavailable"
+ *  result when no search backend (SEARXNG_URL) is configured or reachable. */
 export const webSearchContract: ToolContract = {
   name: 'web_search',
   description:

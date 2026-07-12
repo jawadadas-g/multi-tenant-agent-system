@@ -1,0 +1,24 @@
+# SearXNG config for the MAS platform's web_search tool (local dev).
+#
+# Free, self-hosted, no API key. `use_default_settings: true` merges these
+# overrides on top of the image defaults, so we only set what matters here:
+#   - the JSON output format (off by default) so web_search can consume results
+#   - the limiter off, so the platform's own automated calls aren't bot-blocked
+#     (this instance is private/local, not public)
+# Change secret_key for anything beyond local dev.
+use_default_settings: true
+
+general:
+  instance_name: "MAS Search"
+  donation_url: false
+
+server:
+  secret_key: "mas-local-dev-searxng-change-me"
+  limiter: false
+  image_proxy: false
+
+search:
+  safe_search: 0
+  formats:
+    - html
+    - json

@@ -4,9 +4,13 @@
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
 $langfuseCompose = Join-Path (Split-Path -Parent $root) "Demo\infra\langfuse\docker-compose.yml"
+$searxngCompose = Join-Path $root "infra\searxng\docker-compose.yml"
 
 Write-Host "==> Stopping Langfuse (docker compose down)..."
 docker compose -f $langfuseCompose down
+
+Write-Host "==> Stopping SearXNG (docker compose down)..."
+docker compose -f $searxngCompose down
 
 Write-Host "==> Stopping Supabase local stack..."
 Push-Location $root

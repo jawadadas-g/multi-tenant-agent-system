@@ -7,7 +7,7 @@
  *
  *   Phase 2 (added):
  *     11. platform tools: get_current_datetime + calculator complete real runs
- *         (web_search SKIPs cleanly without BRAVE_API_KEY).
+ *         (web_search SKIPs cleanly without SEARXNG_URL).
  *     12. taint: a run that fetches external content is flagged tainted; the
  *         pending approval + GET /runs/:id both surface it; rejecting completes.
  *     13. version pinning now inserts v3 (v2 comes from the seed).
@@ -464,10 +464,11 @@ async function main(): Promise<void> {
     typeof calcView.final_answer === 'string' && calcView.final_answer.replace(/,/g, '').includes('1055'),
     `answer=${(calcView.final_answer ?? '').slice(0, 90)}`);
 
-  // web_search needs a live API key; SKIP cleanly (with a warning) without one.
-  if (!CONFIG.braveApiKey) {
-    skip('web_search run calls web_search (outcome ok)', 'BRAVE_API_KEY not set');
-    skip('web_search run produces a final answer', 'BRAVE_API_KEY not set');
+  // web_search needs a live SearXNG backend; SKIP cleanly (with a warning) when
+  // SEARXNG_URL is not configured.
+  if (!CONFIG.searxngUrl) {
+    skip('web_search run calls web_search (outcome ok)', 'SEARXNG_URL not set');
+    skip('web_search run produces a final answer', 'SEARXNG_URL not set');
   } else {
     const ws = await api(acmeKey, 'POST', '/runs', {
       task: 'Search the web for the current typical retail price of a home EV charger, and briefly summarise citing one source URL.',

@@ -1,12 +1,14 @@
-# Brings up ALL infrastructure for the phase-0 spine:
+# Brings up ALL infrastructure for the platform:
 #   1. Langfuse   — docker compose up -d, REUSING the compose in ..\Demo\infra\langfuse
 #                   (single source of truth; deliberately not duplicated here)
-#   2. Supabase   — local stack via the Supabase CLI (db + kong + postgrest +
+#   2. SearXNG    — docker compose up -d (infra\searxng); web_search backend on :8888
+#   3. Supabase   — local stack via the Supabase CLI (db + kong + postgrest +
 #                   gotrue + postgres-meta + Studio dashboard on :54323)
-#   3. Temporal   — dev server in a separate window, persisting to temporal.db
+#   4. Temporal   — dev server in a separate window, persisting to temporal.db
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $langfuseCompose = Join-Path (Split-Path -Parent $root) "Demo\infra\langfuse\docker-compose.yml"
+$searxngCompose = Join-Path $root "infra\searxng\docker-compose.yml"
 
 if (-not (Test-Path $langfuseCompose)) {
   Write-Error "Langfuse compose not found at $langfuseCompose (expected the Demo checkout next to MAS)."
@@ -28,6 +30,13 @@ docker compose -f $langfuseCompose up -d
 # with ErrorActionPreference=Stop, so check $LASTEXITCODE explicitly.
 if ($LASTEXITCODE -ne 0) {
   Write-Error "Langfuse failed to start (docker compose exited $LASTEXITCODE). Is Docker Desktop running?"
+  exit 1
+}
+
+Write-Host "==> Starting SearXNG (docker compose up -d, web_search backend)..."
+docker compose -f $searxngCompose up -d
+if ($LASTEXITCODE -ne 0) {
+  Write-Error "SearXNG failed to start (docker compose exited $LASTEXITCODE). Is Docker Desktop running?"
   exit 1
 }
 
@@ -57,6 +66,7 @@ if (Get-Process temporal -ErrorAction SilentlyContinue) {
 Write-Host ""
 Write-Host "Temporal UI     : http://localhost:8233"
 Write-Host "Langfuse UI     : http://localhost:3000"
+Write-Host "SearXNG         : http://localhost:8888  (web_search backend)"
 Write-Host "Supabase API    : http://127.0.0.1:54321  (service_role key: supabase status)"
 Write-Host "Supabase Studio : http://127.0.0.1:54323  (browse tenants/runs/events)"
 Write-Host ""
