@@ -1,0 +1,15 @@
+# secrets & local run state
+.env
+.agent-last-run
+
+# Temporal dev-server persistence file (durability demo state)
+temporal.db
+temporal.db-*
+
+# cloned Langfuse repo + its docker artifacts (Phase 1 infra)
+infra/
+
+# node / build
+node_modules/
+dist/
+*.log

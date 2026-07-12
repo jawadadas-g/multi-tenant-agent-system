@@ -1,0 +1,9 @@
+node_modules/
+.env
+seed-keys.txt
+temporal.db
+temporal.db-*
+*.log
+# Supabase local dev artifacts
+supabase/.branches
+supabase/.temp
