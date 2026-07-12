@@ -7,7 +7,9 @@
  * side effect here would be bundled into the deterministic workflow sandbox.
  */
 
-/** Safety cap on the agent's tool-use loop. */
+/** Default safety cap on the agent's tool-use loop. As of phase 1 the ACTUAL
+ *  cap is a property of the pinned agent version (agent_versions.max_iterations);
+ *  this constant is only the fallback/seed default. */
 export const MAX_ITERATIONS = 10;
 
 /** A single Anthropic content block, kept loose so it round-trips through
@@ -23,16 +25,17 @@ export interface ContentBlockLike {
 
 /** One entry in the conversation history. `content` is either a plain string
  *  (the initial user task) or an array of content blocks (assistant turns and
- *  tool results). This lives in workflow state and is passed to activities.
- *  Phase 0 keeps history as workflow state; every message ALSO lands in the
- *  events table so the DB is a complete record (moving history fully to the
- *  DB is phase 1). */
+ *  tool results). As of phase 1 the canonical conversation lives in the
+ *  `messages` table (NOT workflow state); the callClaude activity loads it from
+ *  there and re-sends it to the model. */
 export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string | ContentBlockLike[];
 }
 
-/** The result of one Claude API call, returned by the callClaude activity. */
+/** The raw result of one Claude API call, produced by callModel in the agent
+ *  loop. The callClaude ACTIVITY consumes this to persist the assistant turn +
+ *  agent.message event, then returns only the control-flow slice below. */
 export interface ModelTurn {
   content: ContentBlockLike[];
   stopReason: string | null;
@@ -46,6 +49,22 @@ export interface ModelTurn {
   };
 }
 
+/** What the callClaude activity returns to the WORKFLOW — control flow only.
+ *  The full assistant content blocks are persisted to the messages table by
+ *  the activity itself and never travel back through Temporal, so payloads stay
+ *  small and the conversation stops living in workflow state.
+ *   - toolUses: the tool_use blocks the workflow must route (gate vs execute).
+ *   - text:     the assistant's joined text — the final answer when there are
+ *               no tool_uses (the one piece of content the workflow legitimately
+ *               needs, to store as runs.final_answer and return).
+ *   - hasText:  whether text is non-empty. */
+export interface ModelTurnControl {
+  stopReason: string | null;
+  toolUses: Array<{ id: string; name: string; input: Record<string, unknown> }>;
+  text: string;
+  hasText: boolean;
+}
+
 /** A queued gated-tool proposal awaiting human approval. Generic over tools
  *  (the workflow consults the contract risk tier, it does not hardcode names).
  *  Carries its tool_use id so a decision can be matched back to the right
@@ -56,10 +75,14 @@ export interface PendingProposal {
   input: Record<string, unknown>;
 }
 
-/** The human decision delivered via the `approvalDecision` signal. */
+/** The human decision delivered via the `approvalDecision` signal. `toolUseId`
+ *  TARGETS a specific pending proposal (a turn may propose several gated calls);
+ *  the gateway resolves it before signalling, and the workflow accepts the
+ *  decision only if it matches a live, not-yet-decided proposal. */
 export interface ApprovalDecision {
   approved: boolean;
   reason?: string;
+  toolUseId?: string;
 }
 
 /** A human-readable step in the run, surfaced via the getState query. */
@@ -69,7 +92,7 @@ export interface AgentEvent {
 }
 
 /** Fine-grained live state returned by the workflow query (ported from the
- *  demo). The DB `runs.status` column uses the coarser RunStatus below. */
+ *  demo). The DB `runs.status` column uses the RunStatus set below. */
 export interface AgentRunState {
   status:
     | 'starting'
@@ -77,33 +100,39 @@ export interface AgentRunState {
     | 'running_tool'
     | 'awaiting_approval'
     | 'completed'
-    // 'capped'  = hit MAX_ITERATIONS without a final answer (not a clean finish)
+    // 'capped'  = hit max_iterations without a final answer (not a clean finish)
     // 'failed'  = an activity exhausted retries; the run threw
     | 'capped'
     | 'failed';
   iteration: number;
   tenantId: string;
   task: string;
+  agentVersionId: string | null;
   events: AgentEvent[];
   pendingProposals: PendingProposal[];
   finalAnswer: string | null;
 }
 
-/** Coarse run lifecycle persisted in the DB (`runs.status`).
+/** Coarse run lifecycle persisted in the DB (`runs.status`). Every transition
+ *  is mirrored here (via a status event) so GET /runs/:id is live mid-run.
  *  queued            — row created by the gateway, workflow not started yet
- *  running           — workflow picked it up (persistRunStart)
+ *  running           — workflow picked it up / resumed after an approval
+ *  calling_model     — a model call is in flight
+ *  running_tool      — a tool is executing
  *  awaiting_approval — blocked on a human decision for a gated tool
  *  completed/capped/failed — terminal (persistRunEnd). */
 export type RunStatus =
   | 'queued'
   | 'running'
+  | 'calling_model'
+  | 'running_tool'
   | 'awaiting_approval'
   | 'completed'
   | 'capped'
   | 'failed';
 
-/** Event taxonomy for the events table. Every message the model sees or emits
- *  lands here so the DB is a complete record of the run. */
+/** Event taxonomy for the events table (the human-readable AUDIT stream —
+ *  distinct from the canonical `messages` the model consumes). */
 export type RunEventType =
   | 'user.message'
   | 'agent.message'
@@ -117,9 +146,10 @@ export type RunEventType =
 /**
  * TENANT IDENTITY FLOW: `tenantId` (uuid) is resolved by the gateway from the
  * caller's API key hash and is the ONLY tenant identity downstream — it is
- * stamped on every runs/events row. `tenantSlug` rides along solely so the
- * mock tool backend (whose catalogs are keyed by human-readable slug) can
- * resolve data without a DB lookup inside a tool call.
+ * stamped on every row. `tenantSlug` rides along solely so the mock tool
+ * backend (whose catalogs are keyed by human-readable slug) can resolve data
+ * without a DB lookup inside a tool call. `agentName` is resolved to a pinned
+ * agent version by the workflow at start.
  */
 export interface AgentRunInput {
   runId: string;
@@ -127,6 +157,41 @@ export interface AgentRunInput {
   tenantSlug: string;
   task: string;
   agentName: string;
+}
+
+// ---- Agent version resolution ----
+
+export interface LoadAgentVersionInput {
+  tenantId: string;
+  agentName: string;
+}
+
+/** The pinned agent version resolved at run start. The workflow keeps only
+ *  agentVersionId (to pin + pass down), maxIterations (loop bound), and
+ *  gatedTools (see PinnedAgentVersion); the callClaude / executeTool activities
+ *  reload the rest by id (immutable rows, process-cached) so the
+ *  systemPrompt/model never bloat Temporal payloads. */
+export interface AgentVersionResolved {
+  agentVersionId: string;
+  agentId: string;
+  version: number;
+  model: string;
+  systemPrompt: string;
+  enabledTools: string[];
+  maxIterations: number;
+  agentName: string;
+}
+
+/** What loadAgentVersion returns to the workflow: the resolved version PLUS the
+ *  subset of its enabled tools classified `gated` by the contract catalog AT
+ *  RUN START. The workflow branches on this PINNED set (recorded in history)
+ *  rather than calling the bundled isGatedTool() live, so retiering a tool's
+ *  risk + redeploying cannot change how an in-flight run replays — the gated
+ *  classification is pinned to the run exactly like the model and max_iterations
+ *  (retiering only affects NEW runs). The executor still enforces the live tier
+ *  independently (defense in depth). */
+export interface PinnedAgentVersion extends AgentVersionResolved {
+  gatedTools: string[];
 }
 
 // ---- Activity input/output payloads ----
@@ -138,17 +203,30 @@ export interface InitTraceInput {
   task: string;
 }
 
+/**
+ * callClaude no longer receives the conversation — it LOADS the ordered
+ * messages (seq < assistantSeq) from the messages table, calls the model with
+ * the pinned version's model/systemPrompt/tools, then persists the assistant
+ * turn (messages row at assistantSeq) + the agent.message event
+ * (agentMessageEventSeq) itself, returning only ModelTurnControl. The workflow
+ * allocates both seqs deterministically.
+ */
 export interface CallClaudeInput {
   workflowId: string;
+  runId: string;
   tenantId: string;
   iteration: number;
-  messages: ChatMessage[];
+  agentVersionId: string;
+  /** messages-table seq for the assistant turn this call produces. */
+  assistantSeq: number;
+  /** events-table seq for the agent.message audit event. */
+  agentMessageEventSeq: number;
 }
 
 /** Outcome of one pass through the tool executor pipeline.
  *  ok    — the tool ran; `content` is its result
- *  error — structured error (unknown tool / invalid input) to feed back to the
- *          model as a tool_result, NOT a crash
+ *  error — structured error (unknown tool / invalid input / not enabled) to
+ *          feed back to the model as a tool_result, NOT a crash
  *  gated — the tool is approval-gated and was called without approval; the
  *          workflow must route it through the approval gate */
 export type ToolOutcome = 'ok' | 'error' | 'gated';
@@ -158,6 +236,9 @@ export interface ExecuteToolInput {
   runId: string;
   tenantId: string;
   tenantSlug: string;
+  /** Pinned agent version — the executor reloads it to enforce that the tool is
+   *  in this run's enabled_tools (defense in depth, same spirit as the gate). */
+  agentVersionId: string;
   toolName: string;
   toolInput: Record<string, unknown>;
   toolUseId: string;
@@ -193,6 +274,8 @@ export interface PersistRunStartInput {
   workflowId: string;
   agentName: string;
   task: string;
+  /** Pins the run to the exact version it started with (runs.agent_version_id). */
+  agentVersionId: string;
 }
 
 export interface PersistEventInput {
@@ -211,4 +294,54 @@ export interface PersistRunEndInput {
   error?: string;
   /** Seq for the terminal status event row. */
   seq: number;
+}
+
+// ---- Message persistence payloads (phase 1) ----
+
+export interface AppendMessageInput {
+  runId: string;
+  tenantId: string;
+  seq: number;
+  role: 'user' | 'assistant';
+  content: unknown;
+}
+
+/** One tool_result the workflow collected this turn. `content` is the
+ *  (model-cap-applied) tool output; `is_error` marks a failed call. */
+export interface ToolResultInput {
+  tool_use_id: string;
+  content: string;
+  is_error?: boolean;
+}
+
+export interface AppendToolResultsMessageInput {
+  runId: string;
+  tenantId: string;
+  seq: number;
+  results: ToolResultInput[];
+}
+
+// ---- Approval persistence payloads (phase 1) ----
+
+export interface ApprovalProposalInput {
+  toolUseId: string;
+  toolName: string;
+  proposal: unknown;
+}
+
+export interface PersistApprovalsRequestedInput {
+  runId: string;
+  tenantId: string;
+  tenantSlug: string;
+  proposals: ApprovalProposalInput[];
+}
+
+export interface PersistApprovalDecisionInput {
+  runId: string;
+  tenantId: string;
+  tenantSlug: string;
+  toolUseId: string;
+  toolName: string;
+  status: 'approved' | 'rejected';
+  reason: string | null;
 }

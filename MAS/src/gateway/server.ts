@@ -8,12 +8,13 @@
  *     -> request.tenant.id (uuid)
  * That uuid is the ONLY source of tenant identity downstream: it is stamped on
  * the run row, passed into the workflow, and stamped by the workflow onto
- * every event row. Tenant identity is NEVER accepted from the request body or
- * URL — a caller can only ever act as the tenant its key hashes to.
+ * every row. Tenant identity is NEVER accepted from the request body or URL —
+ * a caller can only ever act as the tenant its key hashes to.
  *
  * Cross-tenant probes are indistinguishable from nonexistent resources: every
  * run lookup filters by the caller's tenantId, so another tenant's run id
- * returns the same 404 as a random uuid.
+ * returns the same 404 as a random uuid. Messages, approvals, tool_calls and
+ * audit rows are only ever reached through a run the caller owns.
  */
 import '../config'; // loads .env first
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
@@ -74,7 +75,7 @@ async function authenticate(req: FastifyRequest, reply: FastifyReply): Promise<v
 
 const app = Fastify({ logger: true });
 
-// ---- POST /runs — create a run and start its workflow ----
+// ---- POST /runs — resolve the agent, create a run, start its workflow ----
 app.post('/runs', { preHandler: authenticate }, async (req, reply) => {
   const tenant = req.tenant!;
   const body = (req.body ?? {}) as { agent_name?: unknown; task?: unknown };
@@ -87,12 +88,31 @@ app.post('/runs', { preHandler: authenticate }, async (req, reply) => {
       ? body.agent_name.trim()
       : CONFIG.defaultAgentName;
 
+  // Resolve the agent to its latest version (tenant-private first, then
+  // platform-global). Unknown agent -> 400 before any run is created; the
+  // resolved version is echoed back and (authoritatively) re-pinned by the
+  // workflow at start.
+  const version = await repos.resolveAgentLatestVersion(tenant.id, agentName);
+  if (!version) {
+    return reply
+      .code(400)
+      .send({ error: 'unknown_agent', detail: `No agent named "${agentName}" is available to this tenant.` });
+  }
+
   const runId = crypto.randomUUID();
   const workflowId = `run-${runId}`;
 
   // Run row first (status 'queued'), workflow second: run state lives in
   // Postgres from the moment the run exists, not only in Temporal.
   await repos.insertRun(tenant.id, { id: runId, workflowId, agentName, task, status: 'queued' });
+  await repos.appendAudit(tenant.id, {
+    actor: `tenant:${tenant.slug}`,
+    action: 'run.created',
+    resourceType: 'run',
+    resourceId: runId,
+    detail: { agent_name: agentName, agent_version: version.version },
+    dedupeKey: `${runId}:run.created`,
+  });
 
   try {
     const client = await getTemporal();
@@ -108,10 +128,15 @@ app.post('/runs', { preHandler: authenticate }, async (req, reply) => {
     return reply.code(502).send({ error: 'workflow_start_failed' });
   }
 
-  return reply.code(201).send({ run_id: runId, workflow_id: workflowId });
+  return reply.code(201).send({
+    run_id: runId,
+    workflow_id: workflowId,
+    agent_name: agentName,
+    agent_version: { id: version.agentVersionId, version: version.version, model: version.model },
+  });
 });
 
-// ---- GET /runs/:id — run state + ordered events, straight from the DB ----
+// ---- GET /runs/:id — run state + ordered events + pending approvals ----
 app.get('/runs/:id', { preHandler: authenticate }, async (req, reply) => {
   const tenant = req.tenant!;
   const { id } = req.params as { id: string };
@@ -121,65 +146,80 @@ app.get('/runs/:id', { preHandler: authenticate }, async (req, reply) => {
   if (!result) return reply.code(404).send({ error: 'not_found' });
   const { run, events } = result;
 
-  // Pending approval surfaces from the NEWEST status event — the DB is the
-  // source of truth, no workflow query needed. The scan stops at the first
-  // status event of any kind: if the newest transition is not
-  // awaiting_approval, nothing is pending, even if an older gate event exists
-  // (guards the brief window where the event row lands before runs.status
-  // catches up).
-  let pendingApproval: unknown = null;
-  if (run.status === 'awaiting_approval') {
-    for (let i = events.length - 1; i >= 0; i--) {
-      const e = events[i];
-      if (e.type === 'status') {
-        const content = e.content as { status?: string; pending?: unknown } | null;
-        pendingApproval = content?.status === 'awaiting_approval' ? (content.pending ?? null) : null;
-        break;
-      }
-    }
-  }
+  // Pending approvals come straight from the approvals table (status='pending'),
+  // not parsed out of status events — targeted and always current.
+  const pending = await repos.listPendingApprovals(tenant.id, id);
 
   return {
     run_id: run.id,
     workflow_id: run.workflow_id,
     agent_name: run.agent_name,
+    agent_version_id: run.agent_version_id,
     task: run.task,
     status: run.status,
     final_answer: run.final_answer,
-    pending_approval: pendingApproval,
+    pending_approvals: pending.map((p) => ({
+      tool_use_id: p.tool_use_id,
+      tool_name: p.tool_name,
+      proposal: p.proposal,
+      requested_at: p.requested_at,
+    })),
     created_at: run.created_at,
     updated_at: run.updated_at,
     events: events.map((e) => ({ seq: e.seq, type: e.type, content: e.content, created_at: e.created_at })),
   };
 });
 
-// ---- POST /runs/:id/approve | /reject — tenant-checked, then signal ----
+// ---- POST /runs/:id/approve | /reject — tenant-checked, targeted, then signal ----
 function decisionHandler(approved: boolean) {
   return async (req: FastifyRequest, reply: FastifyReply) => {
     const tenant = req.tenant!;
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
 
-    // Tenant check FIRST: approving another tenant's run must be a 404
+    // Tenant check FIRST: acting on another tenant's run must be a 404
     // indistinguishable from a nonexistent run — we never even look up the
     // workflow for a run the caller doesn't own.
     const run = await repos.getRun(tenant.id, id);
     if (!run) return reply.code(404).send({ error: 'not_found' });
 
-    // A decision is only meaningful while the run is actually gated. Signaling
-    // an open-but-not-gated workflow would queue a decision that could
-    // pre-authorize a future proposal the human never saw — refuse it here
-    // (the workflow ALSO drops decisions with no live proposal; two layers).
-    if (run.status !== 'awaiting_approval') {
+    // A decision is meaningful iff a proposal is still PENDING for this run —
+    // the approvals table is the source of truth, NOT the transient run.status.
+    // (In a multi-proposal turn, approving one proposal flips runs.status to
+    // 'running_tool' while a later proposal is still pending; gating on status
+    // here would 409 that still-valid decision and deadlock the run.)
+    const pending = await repos.listPendingApprovals(tenant.id, id);
+    if (pending.length === 0) {
       return reply.code(409).send({ error: 'not_awaiting_decision', status: run.status });
     }
 
-    const body = (req.body ?? {}) as { reason?: unknown };
+    const body = (req.body ?? {}) as { tool_use_id?: unknown; reason?: unknown };
     const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : undefined;
+    const provided =
+      typeof body.tool_use_id === 'string' && body.tool_use_id.trim() ? body.tool_use_id.trim() : undefined;
+
+    // Resolve WHICH proposal this decision targets.
+    let toolUseId: string;
+    if (provided) {
+      if (!pending.some((p) => p.tool_use_id === provided)) {
+        // Provided but not pending -> 409 (already decided, or never existed).
+        return reply.code(409).send({ error: 'not_pending', tool_use_id: provided, pending: pending.map((p) => p.tool_use_id) });
+      }
+      toolUseId = provided;
+    } else if (pending.length === 1) {
+      toolUseId = pending[0].tool_use_id; // unambiguous: target the sole pending one
+    } else {
+      // Omitted with several pending -> 400 listing what needs a decision.
+      return reply.code(400).send({
+        error: 'ambiguous_approval',
+        detail: 'Several approvals are pending; specify tool_use_id.',
+        pending: pending.map((p) => p.tool_use_id),
+      });
+    }
 
     try {
       const client = await getTemporal();
-      await client.workflow.getHandle(run.workflow_id).signal(approvalSignal, { approved, reason });
+      await client.workflow.getHandle(run.workflow_id).signal(approvalSignal, { approved, reason, toolUseId });
     } catch (err) {
       if (err instanceof WorkflowNotFoundError) {
         // Workflow already closed — the run is not awaiting a decision.
@@ -191,7 +231,7 @@ function decisionHandler(approved: boolean) {
       req.log.error({ err }, 'signal delivery failed');
       return reply.code(502).send({ error: 'signal_failed' });
     }
-    return { ok: true, run_id: run.id, decision: approved ? 'approved' : 'rejected' };
+    return { ok: true, run_id: run.id, tool_use_id: toolUseId, decision: approved ? 'approved' : 'rejected' };
   };
 }
 app.post('/runs/:id/approve', { preHandler: authenticate }, decisionHandler(true));

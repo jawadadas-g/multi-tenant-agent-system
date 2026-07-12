@@ -6,7 +6,8 @@
   "scripts": {
     "gateway": "tsx src/gateway/server.ts",
     "worker": "tsx src/worker.ts",
-    "seed": "tsx scripts/seed-tenants.ts",
+    "seed": "tsx scripts/seed-tenants.ts && tsx scripts/seed-agents.ts",
+    "seed:agents": "tsx scripts/seed-agents.ts",
     "e2e": "tsx scripts/e2e-spine.ts",
     "temporal": "powershell -ExecutionPolicy Bypass -File scripts/start-temporal.ps1",
     "infra:up": "powershell -ExecutionPolicy Bypass -File scripts/infra-up.ps1",

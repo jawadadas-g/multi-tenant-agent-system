@@ -1,11 +1,12 @@
 /**
- * Repository module — the ONLY data-access surface for runs/events.
+ * Repository module — the ONLY data-access surface for tenant-scoped rows.
  *
- * TENANT ENFORCEMENT LIVES HERE: every function that touches runs or events
- * takes `tenantId` as its FIRST argument and applies it as a filter (reads) or
- * stamps it on the row (writes). There is deliberately no function that can
- * reach a run or event without a tenantId, so "forgot the tenant filter" is
- * not an expressible bug at call sites. The single exception is
+ * TENANT ENFORCEMENT LIVES HERE: every function that touches a tenant-scoped
+ * table takes `tenantId` as its FIRST argument and applies it as a filter
+ * (reads) or stamps it on the row (writes). There is deliberately no function
+ * that can reach a run, event, message, tool_call, approval, audit row, or a
+ * tenant-private agent version without a tenantId, so "forgot the tenant
+ * filter" is not an expressible bug at call sites. The single exception is
  * findTenantByApiKeyHash — the auth entry point whose whole job is to RESOLVE
  * the tenant from the caller's key.
  *
@@ -13,7 +14,7 @@
  * activity is retried by the activity retry policy.
  */
 import { getServiceClient } from './client';
-import type { RunStatus, RunEventType } from '../shared/types';
+import type { AgentVersionResolved, RunStatus, RunEventType } from '../shared/types';
 
 export interface TenantRow {
   id: string;
@@ -27,6 +28,7 @@ export interface RunRow {
   tenant_id: string;
   workflow_id: string;
   agent_name: string | null;
+  agent_version_id: string | null;
   task: string;
   status: RunStatus;
   final_answer: string | null;
@@ -44,12 +46,73 @@ export interface EventRow {
   created_at: string;
 }
 
+export interface MessageRow {
+  id: number;
+  run_id: string;
+  tenant_id: string;
+  seq: number;
+  role: 'user' | 'assistant';
+  content: unknown;
+  created_at: string;
+}
+
+/** The immutable configuration slice the activities need to run one turn. */
+export interface AgentVersionRow {
+  id: string;
+  agent_id: string;
+  version: number;
+  model: string;
+  system_prompt: string;
+  enabled_tools: string[];
+  max_iterations: number;
+}
+
+export interface PendingApprovalRow {
+  tool_use_id: string;
+  tool_name: string;
+  proposal: unknown;
+  requested_at: string;
+}
+
+export interface AuditEntry {
+  actor: string;
+  action: string;
+  resourceType?: string;
+  resourceId?: string;
+  detail?: unknown;
+  /** Workflow-deterministic identity for this logical action, so a retry after
+   *  the commit/record crash window cannot append a duplicate audit row. */
+  dedupeKey: string;
+}
+
 function db() {
   return getServiceClient();
 }
 
 function fail(op: string, message: string): never {
   throw new Error(`[db] ${op} failed: ${message}`);
+}
+
+// ---- event content truncation (EVENTS ONLY — never messages) --------------
+// events are the human-readable audit stream, so oversized content is
+// truncated for row-size sanity. messages are the canonical turns the model
+// consumes and are stored verbatim (see appendMessage). The suffix records the
+// original length so an operator knows the row was clipped.
+const EVENT_CONTENT_CAP = 4000;
+
+function truncateString(s: string, cap: number): string {
+  return s.length > cap ? `${s.slice(0, cap)}...[truncated, ${s.length} chars total]` : s;
+}
+
+function truncateDeep(value: unknown, cap: number): unknown {
+  if (typeof value === 'string') return truncateString(value, cap);
+  if (Array.isArray(value)) return value.map((v) => truncateDeep(v, cap));
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) out[k] = truncateDeep(v, cap);
+    return out;
+  }
+  return value;
 }
 
 // ---- tenants (auth entry point) ----
@@ -66,6 +129,100 @@ export async function findTenantByApiKeyHash(apiKeyHash: string): Promise<Tenant
     .maybeSingle();
   if (error) fail('findTenantByApiKeyHash', error.message);
   return (data as TenantRow | null) ?? null;
+}
+
+// ---- agents / agent_versions (definitions as data) ------------------------
+
+/**
+ * Resolve the agent the caller named to its LATEST version, preferring a
+ * tenant-private agent over a platform-global one of the same name. Returns
+ * null when no such agent (or no version) is visible to this tenant — the
+ * gateway turns that into a 400 and the workflow's loadAgentVersion into a
+ * non-retryable failure. Tenant-scoped: a tenant can only ever resolve its own
+ * private agents plus the global ones.
+ */
+export async function resolveAgentLatestVersion(
+  tenantId: string,
+  agentName: string,
+): Promise<AgentVersionResolved | null> {
+  const { data: agents, error: aErr } = await db()
+    .from('agents')
+    .select('id, tenant_id')
+    .eq('name', agentName)
+    .or(`tenant_id.eq.${tenantId},tenant_id.is.null`);
+  if (aErr) fail('resolveAgentLatestVersion', aErr.message);
+  const rows = (agents as Array<{ id: string; tenant_id: string | null }>) ?? [];
+  if (rows.length === 0) return null;
+  // tenant-private wins over global when both exist under the same name.
+  const agent = rows.find((r) => r.tenant_id === tenantId) ?? rows.find((r) => r.tenant_id === null);
+  if (!agent) return null;
+
+  const { data: v, error: vErr } = await db()
+    .from('agent_versions')
+    .select('id, agent_id, version, model, system_prompt, enabled_tools, max_iterations')
+    .eq('agent_id', agent.id)
+    .order('version', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (vErr) fail('resolveAgentLatestVersion', vErr.message);
+  if (!v) return null;
+  const row = v as AgentVersionRow;
+  return {
+    agentVersionId: row.id,
+    agentId: row.agent_id,
+    version: row.version,
+    model: row.model,
+    systemPrompt: row.system_prompt,
+    enabledTools: row.enabled_tools ?? [],
+    maxIterations: row.max_iterations,
+    agentName,
+  };
+}
+
+// agent_versions rows are IMMUTABLE (insert-only), so a version fetched by id
+// never changes — safe to memoise for the process lifetime. Keyed by
+// tenant:version so a tenant-private version is never served to another tenant
+// (the visibility check below runs before anything is cached).
+const versionCache = new Map<string, AgentVersionRow>();
+
+/**
+ * Load one pinned agent version by id, enforcing that it belongs to an agent
+ * visible to this tenant (tenant-private OR global). Returns null otherwise —
+ * a cross-tenant probe for a private version is indistinguishable from a
+ * missing one. Used by callClaude / executeTool to rehydrate the pinned config
+ * without carrying the systemPrompt through Temporal payloads.
+ */
+export async function getAgentVersionById(
+  tenantId: string,
+  agentVersionId: string,
+): Promise<AgentVersionRow | null> {
+  const cacheKey = `${tenantId}:${agentVersionId}`;
+  const cached = versionCache.get(cacheKey);
+  if (cached) return cached;
+
+  const { data, error } = await db()
+    .from('agent_versions')
+    .select('id, agent_id, version, model, system_prompt, enabled_tools, max_iterations, agents(tenant_id)')
+    .eq('id', agentVersionId)
+    .maybeSingle();
+  if (error) fail('getAgentVersionById', error.message);
+  if (!data) return null;
+
+  const embedded = (data as { agents?: unknown }).agents;
+  const agentTenantId = (Array.isArray(embedded) ? embedded[0]?.tenant_id : (embedded as { tenant_id?: string | null })?.tenant_id) ?? null;
+  if (agentTenantId !== null && agentTenantId !== tenantId) return null; // not visible to this tenant
+
+  const row: AgentVersionRow = {
+    id: (data as AgentVersionRow).id,
+    agent_id: (data as AgentVersionRow).agent_id,
+    version: (data as AgentVersionRow).version,
+    model: (data as AgentVersionRow).model,
+    system_prompt: (data as AgentVersionRow).system_prompt,
+    enabled_tools: (data as AgentVersionRow).enabled_tools ?? [],
+    max_iterations: (data as AgentVersionRow).max_iterations,
+  };
+  versionCache.set(cacheKey, row);
+  return row;
 }
 
 // ---- runs ----
@@ -86,11 +243,12 @@ export async function insertRun(
 }
 
 /** Upsert used by the workflow's persistRunStart: normally the gateway already
- *  created the row (status 'queued') and this flips it to 'running'; the
- *  upsert keeps the workflow self-sufficient if the row is ever missing. */
+ *  created the row (status 'queued') and this flips it to 'running' AND pins
+ *  the resolved agent version; the upsert keeps the workflow self-sufficient if
+ *  the row is ever missing. */
 export async function markRunStarted(
   tenantId: string,
-  run: { id: string; workflowId: string; agentName: string; task: string },
+  run: { id: string; workflowId: string; agentName: string; task: string; agentVersionId: string },
 ): Promise<void> {
   const { error } = await db()
     .from('runs')
@@ -100,6 +258,7 @@ export async function markRunStarted(
         tenant_id: tenantId,
         workflow_id: run.workflowId,
         agent_name: run.agentName,
+        agent_version_id: run.agentVersionId,
         task: run.task,
         status: 'running',
         updated_at: new Date().toISOString(),
@@ -156,14 +315,19 @@ export async function getRunWithEvents(
   return { run, events };
 }
 
-// ---- events ----
+// ---- events (audit stream) ----
 
-/** Insert one event row. Idempotent across Temporal activity retries: a
- *  duplicate (run_id, seq) is silently ignored, so a retry after a crash
- *  between "insert" and "record activity result" cannot double-write. */
+/** Insert one event row. Idempotent across Temporal activity retries: by
+ *  default a duplicate (run_id, seq) is silently ignored, so a retry after a
+ *  crash between "insert" and "record activity result" cannot double-write.
+ *  Pass overwrite:true for the agent.message event, whose content must reflect
+ *  the RECORDED model call (a re-billed retry produces different content, and
+ *  the last-recorded attempt is always the final writer). Content is truncated
+ *  (EVENTS ONLY) so a huge tool output cannot bloat the audit row. */
 export async function insertEvent(
   tenantId: string,
   event: { runId: string; seq: number; type: RunEventType; content: unknown },
+  opts: { overwrite?: boolean } = {},
 ): Promise<void> {
   const { error } = await db()
     .from('events')
@@ -173,9 +337,9 @@ export async function insertEvent(
         tenant_id: tenantId,
         seq: event.seq,
         type: event.type,
-        content: event.content,
+        content: truncateDeep(event.content, EVENT_CONTENT_CAP),
       },
-      { onConflict: 'run_id,seq', ignoreDuplicates: true },
+      { onConflict: 'run_id,seq', ignoreDuplicates: !opts.overwrite },
     );
   if (error) fail('insertEvent', error.message);
 }
@@ -189,6 +353,166 @@ export async function listEvents(tenantId: string, runId: string): Promise<Event
     .order('seq', { ascending: true });
   if (error) fail('listEvents', error.message);
   return (data as EventRow[]) ?? [];
+}
+
+// ---- messages (canonical Anthropic-format conversation) ----
+
+/** Append/overwrite one canonical message row. VERBATIM — never truncated (the
+ *  model needs the exact turns on the next call). Upsert on (run_id, seq)
+ *  OVERWRITES on conflict: an assistant turn re-generated by a re-billed
+ *  callClaude retry must end up matching the control data the workflow acted
+ *  on, and the last-recorded attempt is always the final writer. User messages
+ *  (task, tool_results) are deterministic, so overwrite == no-op for them. */
+export async function appendMessage(
+  tenantId: string,
+  message: { runId: string; seq: number; role: 'user' | 'assistant'; content: unknown },
+): Promise<void> {
+  const { error } = await db()
+    .from('messages')
+    .upsert(
+      {
+        run_id: message.runId,
+        tenant_id: tenantId,
+        seq: message.seq,
+        role: message.role,
+        content: message.content,
+      },
+      { onConflict: 'run_id,seq' },
+    );
+  if (error) fail('appendMessage', error.message);
+}
+
+/** The full ordered conversation for a run, as the model consumes it. */
+export async function listMessages(tenantId: string, runId: string): Promise<MessageRow[]> {
+  const { data, error } = await db()
+    .from('messages')
+    .select('*')
+    .eq('tenant_id', tenantId)
+    .eq('run_id', runId)
+    .order('seq', { ascending: true });
+  if (error) fail('listMessages', error.message);
+  return (data as MessageRow[]) ?? [];
+}
+
+// ---- tool_calls (one queryable row per executed tool call) ----
+
+/** Idempotent on (run_id, tool_use_id): an activity retry re-running the tool
+ *  (with the same deterministic idempotency key) cannot create a second row. */
+export async function insertToolCall(
+  tenantId: string,
+  call: {
+    runId: string;
+    toolUseId: string;
+    toolName: string;
+    risk: string | null;
+    input: unknown;
+    outputPreview: string;
+    outcome: 'ok' | 'error' | 'denied_not_enabled';
+    approved: boolean | null;
+    idempotencyKey: string;
+    startedAt: string;
+    finishedAt: string;
+  },
+): Promise<void> {
+  const { error } = await db()
+    .from('tool_calls')
+    .upsert(
+      {
+        run_id: call.runId,
+        tenant_id: tenantId,
+        tool_use_id: call.toolUseId,
+        tool_name: call.toolName,
+        risk: call.risk,
+        input: call.input,
+        output_preview: call.outputPreview,
+        outcome: call.outcome,
+        approved: call.approved,
+        idempotency_key: call.idempotencyKey,
+        started_at: call.startedAt,
+        finished_at: call.finishedAt,
+      },
+      { onConflict: 'run_id,tool_use_id', ignoreDuplicates: true },
+    );
+  if (error) fail('insertToolCall', error.message);
+}
+
+// ---- approvals (targeted human decisions) ----
+
+/** Insert one pending approvals row per gated proposal. Idempotent on
+ *  (run_id, tool_use_id) so a workflow replay/retry cannot duplicate them. */
+export async function insertApprovals(
+  tenantId: string,
+  runId: string,
+  proposals: Array<{ toolUseId: string; toolName: string; proposal: unknown }>,
+): Promise<void> {
+  if (proposals.length === 0) return;
+  const rows = proposals.map((p) => ({
+    run_id: runId,
+    tenant_id: tenantId,
+    tool_use_id: p.toolUseId,
+    tool_name: p.toolName,
+    proposal: p.proposal,
+    status: 'pending',
+  }));
+  const { error } = await db()
+    .from('approvals')
+    .upsert(rows, { onConflict: 'run_id,tool_use_id', ignoreDuplicates: true });
+  if (error) fail('insertApprovals', error.message);
+}
+
+/** Resolve one approvals row (approved|rejected + reason + resolved_at). */
+export async function updateApproval(
+  tenantId: string,
+  update: { runId: string; toolUseId: string; status: 'approved' | 'rejected'; reason: string | null },
+): Promise<void> {
+  const { error } = await db()
+    .from('approvals')
+    .update({
+      status: update.status,
+      reason: update.reason,
+      resolved_at: new Date().toISOString(),
+    })
+    .eq('tenant_id', tenantId)
+    .eq('run_id', update.runId)
+    .eq('tool_use_id', update.toolUseId);
+  if (error) fail('updateApproval', error.message);
+}
+
+/** The gated proposals still awaiting a decision (drives GET /runs/:id
+ *  pending_approvals and the gateway's targeted approve/reject routing). */
+export async function listPendingApprovals(tenantId: string, runId: string): Promise<PendingApprovalRow[]> {
+  const { data, error } = await db()
+    .from('approvals')
+    .select('tool_use_id, tool_name, proposal, requested_at')
+    .eq('tenant_id', tenantId)
+    .eq('run_id', runId)
+    .eq('status', 'pending')
+    .order('requested_at', { ascending: true });
+  if (error) fail('listPendingApprovals', error.message);
+  return (data as PendingApprovalRow[]) ?? [];
+}
+
+// ---- audit_log (append-only) ----
+
+/** Append one audit row (append-only: there is deliberately NO update/delete
+ *  counterpart). Idempotent on the workflow-deterministic dedupe_key, so an
+ *  activity retry after the commit/record crash window cannot double-write. */
+export async function appendAudit(tenantId: string, entry: AuditEntry): Promise<void> {
+  const { error } = await db()
+    .from('audit_log')
+    .upsert(
+      {
+        tenant_id: tenantId,
+        actor: entry.actor,
+        action: entry.action,
+        resource_type: entry.resourceType ?? null,
+        resource_id: entry.resourceId ?? null,
+        detail: entry.detail ?? null,
+        dedupe_key: entry.dedupeKey,
+      },
+      { onConflict: 'dedupe_key', ignoreDuplicates: true },
+    );
+  if (error) fail('appendAudit', error.message);
 }
 
 // ---- health ----

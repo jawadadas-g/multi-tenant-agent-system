@@ -34,7 +34,9 @@ export const CONFIG = {
   // Selects the tool implementation set in src/tools/registry.ts. Only 'mock'
   // exists in phase 0; the flag is the seam where real backends plug in later.
   toolBackend: process.env.TOOL_BACKEND ?? 'mock',
-  defaultAgentName: process.env.DEFAULT_AGENT_NAME ?? 'supplier-agent',
+  // Agent used when POST /runs omits agent_name. Must resolve against the DB
+  // (seeded by scripts/seed-agents.ts as a platform-global agent).
+  defaultAgentName: process.env.DEFAULT_AGENT_NAME ?? 'supplier-assistant',
 } as const;
 
 export const TASK_QUEUE = CONFIG.taskQueue;

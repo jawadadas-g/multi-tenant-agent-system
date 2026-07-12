@@ -21,7 +21,17 @@ export interface Product {
   price_usd: number;
   stock: number;
   units_sold_30d: number;
+  /** Optional free-text datasheet. Used on exactly one product below as a
+   *  deliberately OVERSIZED field (~6k chars) so the e2e can prove the
+   *  content-size handling: the list_products tool_result is truncated in the
+   *  EVENTS audit copy (cap 4000) but stored VERBATIM in the messages row the
+   *  model consumes (which is only capped at 20000). */
+  datasheet?: string;
 }
+
+// ~6000 chars: over the 4000 events cap, under the 20000 model cap. Placed on a
+// FAST mover (diesel) so it never affects slow-mover reasoning or the campaign.
+const OVERSIZED_DATASHEET_FIXTURE = 'Automotive diesel technical datasheet section. '.repeat(128);
 
 export interface Campaign {
   id: string;
@@ -47,7 +57,7 @@ const TENANT_DATA: Record<string, TenantData> = {
     products: [
       { id: 'lpg-12kg', name: 'LPG Cylinder 12kg', category: 'LPG', price_usd: 24.0, stock: 320, units_sold_30d: 610 },
       { id: 'lpg-45kg', name: 'LPG Cylinder 45kg', category: 'LPG', price_usd: 78.0, stock: 140, units_sold_30d: 190 },
-      { id: 'diesel-1l', name: 'Automotive Diesel (per litre)', category: 'Fuel', price_usd: 1.45, stock: 50000, units_sold_30d: 41200 },
+      { id: 'diesel-1l', name: 'Automotive Diesel (per litre)', category: 'Fuel', price_usd: 1.45, stock: 50000, units_sold_30d: 41200, datasheet: OVERSIZED_DATASHEET_FIXTURE },
       { id: 'ev-ac-7kw', name: 'EV Charger — AC Type 2 (7kW)', category: 'EV', price_usd: 640.0, stock: 210, units_sold_30d: 8 },
       { id: 'ev-dc-50kw', name: 'EV Charger — DC Fast (50kW)', category: 'EV', price_usd: 12800.0, stock: 34, units_sold_30d: 1 },
     ],

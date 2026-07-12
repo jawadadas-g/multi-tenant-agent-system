@@ -1,88 +1,142 @@
 /**
  * The durable agent run — ONE workflow == ONE agent run.
  *
- * DETERMINISM CONTRACT (this is the heart of the Temporal integration):
+ * DETERMINISM CONTRACT (the heart of the Temporal integration):
  *   - This function is replayed from history after any crash/restart, so it
  *     must be pure and deterministic. It contains NO LLM calls, NO tool
  *     execution, NO DB/Langfuse calls, NO Date/Math.random, NO network. All of
- *     that lives in activities (see ../activities.ts), invoked via `acts`.
- *     The only non-@temporalio imports are shared types and the PURE tool
- *     contracts (object literals — no side effects).
- *   - The conversation history (`messages`) is ordinary workflow state. It's
- *     passed into each activity and grows across turns. On replay Temporal
- *     feeds back the recorded activity results, so `messages` is rebuilt
- *     identically and completed activities never re-run. Every message ALSO
- *     lands in the events table (with a workflow-maintained seq) so the DB is
- *     a complete record of the run.
- *   - The tool-use loop itself lives HERE (not in the agent module) precisely
- *     so it is durable: the loop counter, the pending-approval wait, the seq
- *     counter, and the message array all survive worker restarts.
+ *     that lives in activities (see ../activities.ts). The only non-@temporalio
+ *     imports are shared types and the PURE tool contracts (object literals).
+ *   - The workflow holds ONLY control state: status, iteration, the two seq
+ *     counters, pending proposals, and the decisions queue. It does NOT hold
+ *     the conversation.
  *
- * APPROVAL GATE: when the model asks to call a tool whose CONTRACT is
- * classified risk='gated' (the workflow consults the contract catalog, it
- * does not hardcode tool names), the workflow does NOT execute it. It records
- * the proposal, flips status to `awaiting_approval` (in workflow state AND the
- * DB), and blocks on `condition()` with NO timeout until an `approvalDecision`
- * signal arrives. On approve it runs the tool (via the executor, which
- * independently enforces the same gate); on reject it feeds a rejection back
- * to the model so it can respond gracefully.
+ * CONVERSATION HISTORY LIVES IN POSTGRES (phase 1, the structural change):
+ *   The canonical Anthropic-format turns live in the `messages` table. The
+ *   workflow allocates a deterministic message seq for each turn but never sees
+ *   the content: the initial user task and each tool_results user turn are
+ *   written by activities (appendMessage / appendToolResultsMessage); each
+ *   assistant turn is written by callClaude itself. callClaude then LOADS the
+ *   ordered history (seq < the turn it is about to produce) from the DB and
+ *   re-sends it to the model, returning only control-flow data.
+ *
+ *   WHY THIS IS REPLAY-SAFE (kill-the-worker durability is preserved):
+ *     1. The workflow awaits each persist activity (appendMessage, the
+ *        assistant write inside callClaude, appendToolResultsMessage) BEFORE it
+ *        schedules the NEXT callClaude. Temporal records an activity's result
+ *        only after the activity function returns — i.e. after its awaited DB
+ *        write has durably committed. So by the time a callClaude runs, every
+ *        message it needs is already in Postgres.
+ *     2. On replay, completed activities are NOT re-run — Temporal feeds back
+ *        their recorded results — so callClaude only actually re-reads the DB
+ *        when it genuinely re-executes (first run, or a retry). The message
+ *        seqs it reads are the same deterministic values on every replay.
+ *     3. Every write is idempotent on a workflow-deterministic key
+ *        (messages/events on (run_id, seq); tool_calls/approvals on
+ *        (run_id, tool_use_id)), so an activity retry re-reads/re-writes
+ *        harmlessly. Assistant rows overwrite so a re-billed retry stays
+ *        consistent with the control data the workflow acted on.
+ *
+ * AGENT DEFINITIONS ARE DATA: the workflow calls loadAgentVersion FIRST,
+ * resolving `agentName` (tenant-private first, then platform-global) to its
+ * LATEST version, and pins the whole run to that version id (stored on the run
+ * row). Mid-run edits to an agent create new versions that only apply to NEW
+ * runs — this in-flight run keeps its pinned version. The model / system prompt
+ * / enabled tools all come from that version.
+ *
+ * TARGETED APPROVAL GATE: when the model asks to call a tool that this run's
+ * PINNED version classifies as gated (the gated set is resolved once at run
+ * start by loadAgentVersion and recorded in history — NOT read live from the
+ * bundle, so retiering a tool + redeploying can't change replay), the workflow
+ * records a pending approvals row per proposal,
+ * flips status to `awaiting_approval`, and blocks on `condition()` with NO
+ * timeout. Each `approvalDecision` signal TARGETS a specific tool_use_id, so a
+ * decision resolves exactly that proposal — the model can propose several gated
+ * calls in one turn and the human can decide them independently.
  *
  * TERMINAL STATES are honest: `completed` (real final answer), `capped` (hit the
- * iteration cap without one), `failed` (an activity exhausted its retries — the
- * body is wrapped so we record the failure + finalize the trace, then rethrow).
+ * pinned max_iterations without one), `failed` (an activity exhausted its
+ * retries — recorded + trace finalized, then rethrown).
  */
 import { proxyActivities, setHandler, condition, workflowInfo } from '@temporalio/workflow';
 import type * as activities from '../activities';
 import { approvalSignal, getStateQuery } from './signals';
-import { isGatedTool } from '../tools/contracts';
 import {
   MAX_ITERATIONS,
   type AgentEvent,
   type AgentRunInput,
   type AgentRunState,
   type ApprovalDecision,
-  type ChatMessage,
-  type ContentBlockLike,
   type PendingProposal,
+  type RunStatus,
+  type ToolResultInput,
 } from '../shared/types';
 
-// Activity proxy: retries transient Anthropic / Supabase / Langfuse / network
-// failures with exponential backoff. 10 attempts capped at 30s intervals gives
-// a run a few MINUTES of cushion across an infra blip (a Supabase restart or a
-// 529 burst must not permanently fail a durable run) while still terminating
-// honestly if a dependency stays down. Non-retryable ApplicationFailures (e.g.
-// a 4xx from Anthropic, or an unknown tenant) skip the retries and fail the
-// run immediately. Type-only import of `activities` keeps the activity code
-// out of the workflow bundle.
-const acts = proxyActivities<typeof activities>({
+// SPLIT RETRY PROFILES — the re-run cost of each activity class differs, so the
+// retry budget does too:
+//   * db (persistence + tracing): cheap, idempotent infra ops. Tolerate a long
+//     infra blip (a Supabase restart must not fail a durable run): 10 attempts.
+//   * callClaude: a retry RE-INVOKES and RE-BILLS the model, so keep the budget
+//     tight — 4 attempts is enough to ride out a 429/5xx burst without paying
+//     for many duplicate generations.
+//   * executeTool: side-effecting (idempotency-keyed for exactly-once), but a
+//     transient backend blip is worth a few more tries than the model: 5.
+const db = proxyActivities<
+  Pick<
+    typeof activities,
+    | 'loadAgentVersion'
+    | 'persistRunStart'
+    | 'initTrace'
+    | 'persistEvent'
+    | 'persistRunEnd'
+    | 'appendMessage'
+    | 'appendToolResultsMessage'
+    | 'persistApprovalsRequested'
+    | 'persistApprovalDecision'
+    | 'finalizeTrace'
+  >
+>({
+  startToCloseTimeout: '1 minute',
+  retry: { initialInterval: '1s', backoffCoefficient: 2, maximumInterval: '30s', maximumAttempts: 10 },
+});
+
+const model = proxyActivities<Pick<typeof activities, 'callClaude'>>({
   startToCloseTimeout: '2 minutes',
-  retry: {
-    initialInterval: '1s',
-    backoffCoefficient: 2,
-    maximumInterval: '30s',
-    maximumAttempts: 10,
-  },
+  retry: { initialInterval: '2s', backoffCoefficient: 2, maximumInterval: '30s', maximumAttempts: 4 },
+});
+
+const tool = proxyActivities<Pick<typeof activities, 'executeTool'>>({
+  startToCloseTimeout: '2 minutes',
+  retry: { initialInterval: '1s', backoffCoefficient: 2, maximumInterval: '30s', maximumAttempts: 5 },
 });
 
 export async function agentRun(input: AgentRunInput): Promise<string> {
   const { runId, tenantId, tenantSlug, task, agentName } = input;
   const workflowId = workflowInfo().workflowId;
 
-  // ---- Workflow state (all deterministic; drives the query + DB writes) ----
+  // ---- Workflow state (control ONLY — no conversation history) ----
   let status: AgentRunState['status'] = 'starting';
   let iteration = 0;
+  let maxIterations = MAX_ITERATIONS; // replaced by the pinned version below
+  let agentVersionId: string | null = null;
+  // The gated-tool set PINNED at run start (from loadAgentVersion). Branching on
+  // this recorded set — not the live bundled contract tier — keeps replays
+  // deterministic across a tool-risk retier + redeploy.
+  let gatedTools = new Set<string>();
   const events: AgentEvent[] = [];
   const pendingProposals: PendingProposal[] = [];
   let finalAnswer: string | null = null;
   // Approval decisions arrive via signal; queue them so none is lost and TS
   // control-flow analysis stays happy (a signal-mutated single var confuses it).
   const decisions: ApprovalDecision[] = [];
-  let processedDecisions = 0;
-  // Monotonic event sequence, maintained as workflow state so it is identical
-  // on replay and satisfies UNIQUE(run_id, seq). Gaps are allowed (a gated
-  // marker consumes no event row) — only ordering matters.
+  // Two INDEPENDENT monotonic counters, both workflow state so they are
+  // identical on replay and satisfy the UNIQUE(run_id, seq) constraints:
+  //   seq    -> events table (the human-readable audit stream)
+  //   msgSeq -> messages table (the canonical turns the model consumes)
   let seq = 0;
   const nextSeq = () => ++seq;
+  let msgSeq = 0;
+  const nextMsgSeq = () => ++msgSeq;
 
   const push = (type: string, detail: string) => events.push({ type, detail });
 
@@ -92,148 +146,160 @@ export async function agentRun(input: AgentRunInput): Promise<string> {
     iteration,
     tenantId,
     task,
+    agentVersionId,
     events,
     pendingProposals,
     finalAnswer,
   }));
   setHandler(approvalSignal, (d: ApprovalDecision) => {
-    // Accept a decision ONLY when there is a live proposal for it to apply to
-    // (one decision per pending proposal, oldest-first — the ported queue
-    // semantics). Anything else — a double-clicked approve, a stale client, a
-    // decision sent while the agent is running — is dropped, so a stray signal
-    // can never pre-authorize a FUTURE gated call the human never reviewed.
-    // Reading workflow state here is deterministic: handlers replay in
-    // recorded history order.
-    if (decisions.length - processedDecisions < pendingProposals.length) {
-      decisions.push(d);
-    }
+    // TARGETED: accept a decision ONLY when it names a LIVE pending proposal
+    // that has not already been decided. Anything else — an untargeted signal,
+    // a decision for a tool_use that is not pending, a double-click, a stale
+    // client — is dropped, so a stray signal can never pre-authorize a gated
+    // call the human never reviewed. Reading workflow state here is
+    // deterministic: handlers replay in recorded history order.
+    if (!d.toolUseId) return;
+    const live = pendingProposals.some((p) => p.toolUseId === d.toolUseId);
+    const alreadyDecided = decisions.some((x) => x.toolUseId === d.toolUseId);
+    if (live && !alreadyDecided) decisions.push(d);
   });
 
+  // Persist a status transition + mirror it onto runs.status (see persistEvent)
+  // so GET /runs/:id is live mid-run. Terminal states go through persistRunEnd.
+  const persistStatus = (dbStatus: RunStatus, extra?: Record<string, unknown>) =>
+    db.persistEvent({ runId, tenantId, seq: nextSeq(), type: 'status', content: { status: dbStatus, ...(extra ?? {}) } });
+
   try {
-    // Run row exists (gateway created it as 'queued') BEFORE the first model
-    // call; this flips it to 'running' and anchors the trace.
-    await acts.persistRunStart({ runId, tenantId, workflowId, agentName, task });
-    await acts.initTrace({ workflowId, runId, tenantId, task });
-    await acts.persistEvent({
-      runId,
-      tenantId,
-      seq: nextSeq(),
-      type: 'user.message',
-      content: { text: task },
-    });
+    // Resolve + PIN the agent version FIRST; everything downstream uses it.
+    const version = await db.loadAgentVersion({ tenantId, agentName });
+    agentVersionId = version.agentVersionId;
+    maxIterations = version.maxIterations;
+    gatedTools = new Set(version.gatedTools);
 
-    const messages: ChatMessage[] = [{ role: 'user', content: task }];
+    // Run row exists (gateway created it as 'queued'); this flips it to
+    // 'running' and pins the version, then anchors the trace.
+    await db.persistRunStart({ runId, tenantId, workflowId, agentName, task, agentVersionId });
+    await db.initTrace({ workflowId, runId, tenantId, task });
 
-    for (iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
+    // The initial user task: canonical message row + human-readable event.
+    await db.appendMessage({ runId, tenantId, seq: nextMsgSeq(), role: 'user', content: task });
+    await db.persistEvent({ runId, tenantId, seq: nextSeq(), type: 'user.message', content: { text: task } });
+
+    for (iteration = 1; iteration <= maxIterations; iteration++) {
       status = 'calling_model';
-      const turn = await acts.callClaude({ workflowId, tenantId, iteration, messages });
-      messages.push({ role: 'assistant', content: turn.content });
-      await acts.persistEvent({
+      await persistStatus('calling_model');
+
+      // Allocate the seqs this turn will occupy; callClaude persists the
+      // assistant message (assistantSeq) + agent.message event, loads the
+      // history before this turn, and returns control flow only.
+      const assistantSeq = nextMsgSeq();
+      const agentMessageEventSeq = nextSeq();
+      const turn = await model.callClaude({
+        workflowId,
         runId,
         tenantId,
-        seq: nextSeq(),
-        type: 'agent.message',
-        content: { iteration, stop_reason: turn.stopReason, content: turn.content },
+        iteration,
+        agentVersionId,
+        assistantSeq,
+        agentMessageEventSeq,
       });
 
-      const toolUses = turn.content.filter((b) => b.type === 'tool_use');
-
       // No tool calls -> the model has produced its final text answer.
-      if (turn.stopReason !== 'tool_use' || toolUses.length === 0) {
-        finalAnswer = turn.content
-          .filter((b) => b.type === 'text')
-          .map((b) => b.text ?? '')
-          .join('\n')
-          .trim();
+      if (turn.stopReason !== 'tool_use' || turn.toolUses.length === 0) {
+        finalAnswer = turn.text;
         push('final', 'Agent produced its final answer.');
         status = 'completed';
         break;
       }
 
-      // A single turn can contain several tool_use blocks. Tools whose contract
-      // is NOT gated run immediately; every gated call is queued as a pending
-      // proposal and then decided OLDEST-FIRST (each approvalDecision signal
-      // applies to the oldest queued proposal). Every tool_use id gets exactly
-      // one tool_result, all returned together in the next user message.
-      const toolResults: ContentBlockLike[] = [];
-      const gated = toolUses.filter((b) => isGatedTool((b.name ?? '') as string));
-      const immediate = toolUses.filter((b) => !isGatedTool((b.name ?? '') as string));
+      // A single turn can contain several tool_use blocks. Non-gated tools run
+      // immediately; gated calls are queued as pending proposals and decided
+      // per-tool_use_id. Every tool_use id gets exactly one tool_result, all
+      // returned together in the next (tool_results) user message.
+      const toolResults: ToolResultInput[] = [];
+      const gated = turn.toolUses.filter((t) => gatedTools.has(t.name));
+      const immediate = turn.toolUses.filter((t) => !gatedTools.has(t.name));
 
-      for (const tu of immediate) {
-        const toolName = tu.name as string;
-        const toolUseId = tu.id as string;
+      if (immediate.length > 0) {
         status = 'running_tool';
-        push('tool', `Running tool: ${toolName}.`);
-        await acts.persistEvent({
+        await persistStatus('running_tool');
+      }
+      for (const tu of immediate) {
+        push('tool', `Running tool: ${tu.name}.`);
+        await db.persistEvent({
           runId,
           tenantId,
           seq: nextSeq(),
           type: 'agent.tool_use',
-          content: { tool_use_id: toolUseId, tool_name: toolName, input: tu.input ?? {} },
+          content: { tool_use_id: tu.id, tool_name: tu.name, input: tu.input },
         });
-        const res = await acts.executeTool({
+        const res = await tool.executeTool({
           workflowId,
           runId,
           tenantId,
           tenantSlug,
-          toolName,
-          toolInput: (tu.input ?? {}) as Record<string, unknown>,
-          toolUseId,
-          idempotencyKey: `${workflowId}-${toolUseId}`,
+          agentVersionId,
+          toolName: tu.name,
+          toolInput: tu.input,
+          toolUseId: tu.id,
+          idempotencyKey: `${workflowId}-${tu.id}`,
           approved: false,
           resultSeq: nextSeq(),
         });
         if (res.outcome === 'gated') {
-          // Defense in depth: the executor's registry classifies this tool as
-          // gated even though this workflow bundle didn't. Route it through
-          // the approval gate below instead of dropping it.
+          // Defense in depth: the executor classifies this tool as gated even
+          // though this workflow bundle didn't. Route it through the gate.
           gated.push(tu);
           continue;
         }
         toolResults.push({
-          type: 'tool_result',
-          tool_use_id: toolUseId,
+          tool_use_id: tu.id,
           content: res.content,
           ...(res.outcome === 'error' ? { is_error: true } : {}),
         });
       }
 
       if (gated.length > 0) {
-        // Queue every proposal so the query + DB can surface them all at once.
+        // Queue every proposal (workflow state) and record the pending
+        // approvals rows BEFORE flipping status, so the gateway never sees
+        // awaiting_approval without the rows it needs to target a decision.
         for (const tu of gated) {
-          pendingProposals.push({
-            toolUseId: tu.id as string,
-            toolName: tu.name as string,
-            input: (tu.input ?? {}) as Record<string, unknown>,
-          });
+          pendingProposals.push({ toolUseId: tu.id, toolName: tu.name, input: tu.input });
         }
-        status = 'awaiting_approval';
-        push('approval_requested', `${gated.length} gated tool call(s) proposed; awaiting human decision (oldest first).`);
-        // 'status' events also mirror onto runs.status, so API pollers see
-        // awaiting_approval (and the pending proposals) straight from the DB.
-        await acts.persistEvent({
+        await db.persistApprovalsRequested({
           runId,
           tenantId,
-          seq: nextSeq(),
-          type: 'status',
-          content: { status: 'awaiting_approval', pending: pendingProposals.map((p) => ({ ...p })) },
+          tenantSlug,
+          proposals: gated.map((tu) => ({ toolUseId: tu.id, toolName: tu.name, proposal: tu.input })),
         });
+        status = 'awaiting_approval';
+        push('approval_requested', `${gated.length} gated tool call(s) proposed; awaiting human decision.`);
+        await persistStatus('awaiting_approval', { pending: pendingProposals.map((p) => ({ ...p })) });
 
         for (const tu of gated) {
-          const toolUseId = tu.id as string;
-          const toolName = tu.name as string;
-          const label = ((tu.input ?? {}) as { name?: string }).name ?? toolName;
+          const toolUseId = tu.id;
+          const toolName = tu.name;
+          const label = (tu.input as { name?: string }).name ?? toolName;
 
-          // Durable wait, NO timeout, until the next decision signal arrives.
-          await condition(() => decisions.length > processedDecisions);
-          const d = decisions[processedDecisions];
-          processedDecisions += 1;
+          // Durable wait, NO timeout, until a decision TARGETING this proposal
+          // arrives (out-of-order decisions across proposals are fine).
+          await condition(() => decisions.some((d) => d.toolUseId === toolUseId));
+          const d = decisions.find((x) => x.toolUseId === toolUseId)!;
 
-          // Clear this proposal from the pending list (decision consumed).
+          // Clear this proposal from the live pending list (decision consumed).
           const idx = pendingProposals.findIndex((p) => p.toolUseId === toolUseId);
           if (idx >= 0) pendingProposals.splice(idx, 1);
 
-          await acts.persistEvent({
+          await db.persistApprovalDecision({
+            runId,
+            tenantId,
+            tenantSlug,
+            toolUseId,
+            toolName,
+            status: d.approved ? 'approved' : 'rejected',
+            reason: d.reason ?? null,
+          });
+          await db.persistEvent({
             runId,
             tenantId,
             seq: nextSeq(),
@@ -244,20 +310,22 @@ export async function agentRun(input: AgentRunInput): Promise<string> {
           if (d.approved) {
             push('approved', `Human APPROVED gated call: "${label}".`);
             status = 'running_tool';
-            await acts.persistEvent({
+            await persistStatus('running_tool');
+            await db.persistEvent({
               runId,
               tenantId,
               seq: nextSeq(),
               type: 'agent.tool_use',
-              content: { tool_use_id: toolUseId, tool_name: toolName, input: tu.input ?? {}, approved: true },
+              content: { tool_use_id: toolUseId, tool_name: toolName, input: tu.input, approved: true },
             });
-            const res = await acts.executeTool({
+            const res = await tool.executeTool({
               workflowId,
               runId,
               tenantId,
               tenantSlug,
+              agentVersionId,
               toolName,
-              toolInput: (tu.input ?? {}) as Record<string, unknown>,
+              toolInput: tu.input,
               toolUseId,
               // Deterministic across replay & retry -> exactly-once execution.
               idempotencyKey: `${workflowId}-${toolUseId}`,
@@ -265,7 +333,6 @@ export async function agentRun(input: AgentRunInput): Promise<string> {
               resultSeq: nextSeq(),
             });
             toolResults.push({
-              type: 'tool_result',
               tool_use_id: toolUseId,
               content: res.content,
               ...(res.outcome === 'error' ? { is_error: true } : {}),
@@ -275,8 +342,8 @@ export async function agentRun(input: AgentRunInput): Promise<string> {
             push('rejected', `Human REJECTED gated call: "${label}" (reason: ${reason}).`);
             // Feed the rejection back so the model can respond gracefully.
             const rejection = `The human reviewer REJECTED this ${toolName} call. Reason: ${reason}. Do NOT attempt it again. Acknowledge the decision and summarise your analysis and recommendation instead.`;
-            toolResults.push({ type: 'tool_result', tool_use_id: toolUseId, content: rejection });
-            await acts.persistEvent({
+            toolResults.push({ tool_use_id: toolUseId, content: rejection });
+            await db.persistEvent({
               runId,
               tenantId,
               seq: nextSeq(),
@@ -287,27 +354,22 @@ export async function agentRun(input: AgentRunInput): Promise<string> {
         }
 
         // All pending decisions consumed — back to work in the DB's eyes too.
-        await acts.persistEvent({
-          runId,
-          tenantId,
-          seq: nextSeq(),
-          type: 'status',
-          content: { status: 'running' },
-        });
+        await persistStatus('running');
       }
 
-      messages.push({ role: 'user', content: toolResults });
+      // The canonical tool_results user message closes out this turn.
+      await db.appendToolResultsMessage({ runId, tenantId, seq: nextMsgSeq(), results: toolResults });
     }
 
     if (finalAnswer === null) {
       // Hit the safety cap without a final answer — be honest, don't call it 'completed'.
-      finalAnswer = `Reached the ${MAX_ITERATIONS}-iteration safety cap without a final answer.`;
+      finalAnswer = `Reached the ${maxIterations}-iteration safety cap without a final answer.`;
       push('capped', 'Hit the iteration safety cap without a final answer.');
       status = 'capped';
     }
 
-    await acts.finalizeTrace({ workflowId, finalAnswer });
-    await acts.persistRunEnd({
+    await db.finalizeTrace({ workflowId, finalAnswer });
+    await db.persistRunEnd({
       runId,
       tenantId,
       status: status === 'capped' ? 'capped' : 'completed',
@@ -324,12 +386,12 @@ export async function agentRun(input: AgentRunInput): Promise<string> {
     status = 'failed';
     push('failed', `Run failed: ${message}`);
     try {
-      await acts.finalizeTrace({ workflowId, error: message });
+      await db.finalizeTrace({ workflowId, error: message });
     } catch {
       // best-effort
     }
     try {
-      await acts.persistRunEnd({ runId, tenantId, status: 'failed', error: message, seq: nextSeq() });
+      await db.persistRunEnd({ runId, tenantId, status: 'failed', error: message, seq: nextSeq() });
     } catch {
       // best-effort
     }

@@ -6,26 +6,39 @@
  * calls these via proxyActivities; Temporal records each result in history so
  * that on replay (after a crash/restart) completed activities are NOT re-run.
  * Each activity flushes Langfuse before returning so a crash right after
- * can't lose the trace; each DB event write is idempotent on (run_id, seq)
- * so an activity retry can't double-write.
+ * can't lose the trace; each DB write is idempotent on a workflow-deterministic
+ * key so an activity retry can't double-write.
+ *
+ * PHASE 1: the conversation lives in the `messages` table, not workflow state.
+ * callClaude LOADS the ordered history from the DB, calls the model, and
+ * persists the assistant turn itself — so the full content never travels back
+ * through Temporal (the workflow gets only control-flow data).
  */
 import Anthropic from '@anthropic-ai/sdk';
 import { ApplicationFailure } from '@temporalio/common';
-import { callModel } from './agent/loop';
+import { callModel, buildToolSchemas } from './agent/loop';
 import { runToolCall } from './tools/executor';
+import { isGatedTool } from './tools/contracts';
 import * as repos from './db/repos';
 import * as obs from './observability/langfuse';
-import { CONFIG } from './config';
 import type {
+  AppendMessageInput,
+  AppendToolResultsMessageInput,
   CallClaudeInput,
+  ChatMessage,
+  ContentBlockLike,
   ExecuteToolInput,
   ExecuteToolResult,
   FinalizeTraceInput,
   InitTraceInput,
-  ModelTurn,
+  LoadAgentVersionInput,
+  ModelTurnControl,
+  PersistApprovalDecisionInput,
+  PersistApprovalsRequestedInput,
   PersistEventInput,
   PersistRunEndInput,
   PersistRunStartInput,
+  PinnedAgentVersion,
 } from './shared/types';
 
 /** Create the Langfuse trace for this run (one per workflow). */
@@ -34,24 +47,75 @@ export async function initTrace(input: InitTraceInput): Promise<void> {
 }
 
 /**
- * One Claude API call, recorded as a Langfuse generation.
+ * Resolve the named agent to its LATEST version, tenant-private first then
+ * platform-global. The workflow calls this FIRST and pins the whole run to the
+ * returned version. An unknown agent is a deterministic caller error — a retry
+ * can never fix it — so it surfaces as a NON-retryable failure.
+ */
+export async function loadAgentVersion(input: LoadAgentVersionInput): Promise<PinnedAgentVersion> {
+  const resolved = await repos.resolveAgentLatestVersion(input.tenantId, input.agentName);
+  if (!resolved) {
+    throw ApplicationFailure.nonRetryable(
+      `No agent named "${input.agentName}" is available to this tenant (or it has no versions).`,
+      'UnknownAgent',
+    );
+  }
+  // Pin the gated-tool classification NOW (from the contract catalog) so the
+  // workflow branches on this recorded set instead of the live bundled tier —
+  // retiering a tool + redeploying then cannot break an in-flight run's replay.
+  const gatedTools = resolved.enabledTools.filter((name) => isGatedTool(name));
+  return { ...resolved, gatedTools };
+}
+
+/**
+ * One Claude API call for one turn of the pinned agent version.
+ *
+ * Flow: reload the pinned version (immutable, process-cached) -> load the
+ * ordered messages BEFORE this turn (seq < assistantSeq) from the DB -> call
+ * the model with the version's model/systemPrompt/enabled tools -> PERSIST the
+ * assistant turn (messages row + agent.message event) -> return only control
+ * flow. The full content never returns to the workflow.
  *
  * Error policy: 4xx API errors (invalid_request / authentication / permission /
- * not_found) are deterministic — a retry can never fix them — so they surface as
- * a NON-retryable ApplicationFailure that fails the run fast with a clear
- * message. 429 (rate limit), 5xx (server), and network errors are transient, so
- * we let them throw normally and Temporal's retry policy backs off and retries.
+ * not_found) are deterministic — a retry can never fix them — so they surface
+ * as a NON-retryable ApplicationFailure that fails the run fast. 429 (rate
+ * limit), 5xx (server), and network errors are transient, so we let them throw
+ * and Temporal's retry policy backs off and retries.
  *
- * Accepted trade-off: if the Anthropic call SUCCEEDS but the worker dies before
- * Temporal records the activity result, the retry re-invokes the model and
- * re-bills exactly one LLM call. That duplicate cost is accepted for this system
- * (the alternative, maximumAttempts:1, would instead risk discarding a completed
- * call on any transient worker blip — worse for a durable agent).
+ * Accepted trade-off (unchanged from phase 0): if the Anthropic call SUCCEEDS
+ * but the worker dies before Temporal records the result, the retry re-invokes
+ * the model and re-bills one call. The assistant messages/event rows are
+ * OVERWRITE-upserted on (run_id, seq), so the last-recorded attempt (always the
+ * final writer, since retries stop once recorded) leaves the DB consistent with
+ * the control data the workflow acts on.
  */
-export async function callClaude(input: CallClaudeInput): Promise<ModelTurn> {
-  let turn: ModelTurn;
+export async function callClaude(input: CallClaudeInput): Promise<ModelTurnControl> {
+  const version = await repos.getAgentVersionById(input.tenantId, input.agentVersionId);
+  if (!version) {
+    throw ApplicationFailure.nonRetryable(
+      `Pinned agent version ${input.agentVersionId} is not visible to this tenant.`,
+      'UnknownAgentVersion',
+    );
+  }
+
+  // Load the conversation up to (but not including) the turn we are about to
+  // produce. Filtering by seq keeps this deterministic across retries even if a
+  // crashed prior attempt already wrote the assistant row at assistantSeq.
+  const rows = await repos.listMessages(input.tenantId, input.runId);
+  const history: ChatMessage[] = rows
+    .filter((r) => r.seq < input.assistantSeq)
+    .map((r) => ({ role: r.role, content: r.content as string | ContentBlockLike[] }));
+
+  const tools = buildToolSchemas(version.enabled_tools);
+
+  let turn: Awaited<ReturnType<typeof callModel>>;
   try {
-    turn = await callModel(input.messages);
+    turn = await callModel({
+      model: version.model,
+      systemPrompt: version.system_prompt,
+      tools,
+      messages: history,
+    });
   } catch (err) {
     if (
       err instanceof Anthropic.APIError &&
@@ -68,22 +132,53 @@ export async function callClaude(input: CallClaudeInput): Promise<ModelTurn> {
     throw err; // 429 / 5xx / network -> retryable per the workflow's retry policy
   }
 
+  // Persist the assistant turn VERBATIM (canonical) + the agent.message audit
+  // event. Overwrite both so a re-billed retry leaves them matching the
+  // control data returned below.
+  await repos.appendMessage(input.tenantId, {
+    runId: input.runId,
+    seq: input.assistantSeq,
+    role: 'assistant',
+    content: turn.content,
+  });
+  await repos.insertEvent(
+    input.tenantId,
+    {
+      runId: input.runId,
+      seq: input.agentMessageEventSeq,
+      type: 'agent.message',
+      content: { iteration: input.iteration, stop_reason: turn.stopReason, content: turn.content },
+    },
+    { overwrite: true },
+  );
+
   await obs.logGeneration({
     workflowId: input.workflowId,
     tenantId: input.tenantId,
     iteration: input.iteration,
-    model: CONFIG.model,
-    inputMessages: input.messages,
+    model: version.model,
+    inputMessages: history,
     outputContent: turn.content,
     usage: turn.usage,
   });
-  return turn;
+
+  const toolUses = turn.content
+    .filter((b) => b.type === 'tool_use')
+    .map((b) => ({ id: (b.id ?? '') as string, name: (b.name ?? '') as string, input: (b.input ?? {}) as Record<string, unknown> }));
+  const text = turn.content
+    .filter((b) => b.type === 'text')
+    .map((b) => b.text ?? '')
+    .join('\n')
+    .trim();
+
+  return { stopReason: turn.stopReason, toolUses, text, hasText: text.length > 0 };
 }
 
 /**
- * One pass through the tool executor pipeline (resolve -> validate -> gate ->
- * execute -> persist -> span). See src/tools/executor.ts for why gating is
- * enforced here rather than by tool name in the workflow.
+ * One pass through the tool executor pipeline (resolve -> enabled check ->
+ * validate -> gate -> execute -> persist tool_call + event + span). See
+ * src/tools/executor.ts for why gating and the enabled-tool check are enforced
+ * here rather than trusted from the workflow.
  */
 export async function executeTool(input: ExecuteToolInput): Promise<ExecuteToolResult> {
   return runToolCall(input);
@@ -95,25 +190,23 @@ export async function finalizeTrace(input: FinalizeTraceInput): Promise<void> {
 }
 
 // ---- Persistence activities (Supabase) ----
-// The workflow calls these at run start, on every event, and at run end, with
-// a seq counter it maintains as workflow state, so the DB is a complete,
-// ordered record of the run even though conversation history stays in
-// workflow state for phase 0.
 
-/** Flip the gateway-created run row (status 'queued') to 'running'. Upserts so
- *  the workflow is self-sufficient if the row is missing. */
+/** Flip the gateway-created run row (status 'queued') to 'running' and pin the
+ *  resolved agent version onto it. Upserts so the workflow is self-sufficient
+ *  if the row is missing. */
 export async function persistRunStart(input: PersistRunStartInput): Promise<void> {
   await repos.markRunStarted(input.tenantId, {
     id: input.runId,
     workflowId: input.workflowId,
     agentName: input.agentName,
     task: input.task,
+    agentVersionId: input.agentVersionId,
   });
 }
 
-/** Append one event row (idempotent on (run_id, seq)). Events of type 'status'
- *  ALSO mirror the status onto runs.status so pollers see lifecycle changes
- *  without scanning events. */
+/** Append one event row (idempotent on (run_id, seq)). Every non-terminal
+ *  status transition is mirrored onto runs.status so GET /runs/:id is live
+ *  mid-run (terminal states are written by persistRunEnd). */
 export async function persistEvent(input: PersistEventInput): Promise<void> {
   await repos.insertEvent(input.tenantId, {
     runId: input.runId,
@@ -123,14 +216,19 @@ export async function persistEvent(input: PersistEventInput): Promise<void> {
   });
   if (input.type === 'status') {
     const status = (input.content as { status?: string } | null)?.status;
-    if (status === 'running' || status === 'awaiting_approval') {
+    if (
+      status === 'running' ||
+      status === 'calling_model' ||
+      status === 'running_tool' ||
+      status === 'awaiting_approval'
+    ) {
       await repos.updateRunStatus(input.tenantId, input.runId, status);
     }
   }
 }
 
-/** Terminal write: final status + final answer on the run row, plus a terminal
- *  status event so the events stream is self-contained. */
+/** Terminal write: final status + final answer on the run row, a terminal
+ *  status event, and an append-only audit entry. */
 export async function persistRunEnd(input: PersistRunEndInput): Promise<void> {
   await repos.setRunEnd(input.tenantId, input.runId, {
     status: input.status,
@@ -144,5 +242,84 @@ export async function persistRunEnd(input: PersistRunEndInput): Promise<void> {
       status: input.status,
       ...(input.error !== undefined ? { error: input.error } : {}),
     },
+  });
+  await repos.appendAudit(input.tenantId, {
+    actor: 'system',
+    action: 'run.terminal',
+    resourceType: 'run',
+    resourceId: input.runId,
+    detail: { status: input.status, ...(input.error !== undefined ? { error: input.error } : {}) },
+    dedupeKey: `${input.runId}:run.terminal`,
+  });
+}
+
+// ---- Message persistence (phase 1) ----
+
+/** Append one canonical message row (used by the workflow for the initial user
+ *  task; assistant turns are persisted inside callClaude). Idempotent on
+ *  (run_id, seq). */
+export async function appendMessage(input: AppendMessageInput): Promise<void> {
+  await repos.appendMessage(input.tenantId, {
+    runId: input.runId,
+    seq: input.seq,
+    role: input.role,
+    content: input.content,
+  });
+}
+
+/** Write the canonical tool_results user message for a turn: one content block
+ *  per resolved tool call, in the shape Anthropic expects. */
+export async function appendToolResultsMessage(input: AppendToolResultsMessageInput): Promise<void> {
+  const content: ContentBlockLike[] = input.results.map((r) => ({
+    type: 'tool_result',
+    tool_use_id: r.tool_use_id,
+    content: r.content,
+    ...(r.is_error ? { is_error: true } : {}),
+  }));
+  await repos.appendMessage(input.tenantId, {
+    runId: input.runId,
+    seq: input.seq,
+    role: 'user',
+    content,
+  });
+}
+
+// ---- Approval persistence (phase 1) ----
+
+/** Insert one pending approvals row per gated proposal + an audit entry. */
+export async function persistApprovalsRequested(input: PersistApprovalsRequestedInput): Promise<void> {
+  await repos.insertApprovals(
+    input.tenantId,
+    input.runId,
+    input.proposals.map((p) => ({ toolUseId: p.toolUseId, toolName: p.toolName, proposal: p.proposal })),
+  );
+  await repos.appendAudit(input.tenantId, {
+    actor: 'system',
+    action: 'approval.requested',
+    resourceType: 'run',
+    resourceId: input.runId,
+    detail: { tool_use_ids: input.proposals.map((p) => p.toolUseId), tools: input.proposals.map((p) => p.toolName) },
+    // deterministic per gated turn: the proposed tool_use_ids are stable, so a
+    // retry re-keys identically; a later gated turn has different ids.
+    dedupeKey: `${input.runId}:approval.requested:${input.proposals.map((p) => p.toolUseId).sort().join(',')}`,
+  });
+}
+
+/** Resolve one approvals row (approved|rejected) + an audit entry attributed to
+ *  the deciding tenant, including the reason. */
+export async function persistApprovalDecision(input: PersistApprovalDecisionInput): Promise<void> {
+  await repos.updateApproval(input.tenantId, {
+    runId: input.runId,
+    toolUseId: input.toolUseId,
+    status: input.status,
+    reason: input.reason,
+  });
+  await repos.appendAudit(input.tenantId, {
+    actor: `tenant:${input.tenantSlug}`,
+    action: 'approval.decided',
+    resourceType: 'approval',
+    resourceId: input.toolUseId,
+    detail: { run_id: input.runId, tool_name: input.toolName, status: input.status, reason: input.reason },
+    dedupeKey: `${input.runId}:approval.decided:${input.toolUseId}`,
   });
 }
