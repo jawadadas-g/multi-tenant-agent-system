@@ -10,6 +10,7 @@
     "seed:agents": "tsx scripts/seed-agents.ts",
     "e2e": "tsx scripts/e2e-spine.ts",
     "test:tools": "tsx scripts/test-tools.ts",
+    "test:console": "tsx scripts/test-console-api.ts",
     "temporal": "powershell -ExecutionPolicy Bypass -File scripts/start-temporal.ps1",
     "infra:up": "powershell -ExecutionPolicy Bypass -File scripts/infra-up.ps1",
     "infra:down": "powershell -ExecutionPolicy Bypass -File scripts/infra-down.ps1",

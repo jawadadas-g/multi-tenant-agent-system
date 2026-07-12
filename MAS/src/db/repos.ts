@@ -233,7 +233,151 @@ export async function getAgentVersionById(
   return row;
 }
 
+/** A summary of one agent visible to a tenant, with its latest version — drives
+ *  the console's agent list + run picker. `scope` distinguishes a tenant-private
+ *  agent from a platform-global one. */
+export interface AgentSummary {
+  id: string;
+  name: string;
+  description: string | null;
+  scope: 'global' | 'private';
+  latest: {
+    versionId: string;
+    version: number;
+    model: string;
+    enabledTools: string[];
+    toolBudgets: Record<string, number> | null;
+    maxIterations: number;
+  } | null;
+}
+
+/** Agents visible to this tenant (tenant-private + platform-global), each with
+ *  its latest version. Tenant-scoped: a tenant never sees another tenant's
+ *  private agents. */
+export async function listAgentsForTenant(tenantId: string): Promise<AgentSummary[]> {
+  const { data: agents, error } = await db()
+    .from('agents')
+    .select('id, name, description, tenant_id')
+    .or(`tenant_id.eq.${tenantId},tenant_id.is.null`)
+    .order('name', { ascending: true });
+  if (error) fail('listAgentsForTenant', error.message);
+  const rows = (agents as Array<{ id: string; name: string; description: string | null; tenant_id: string | null }>) ?? [];
+  if (rows.length === 0) return [];
+
+  const { data: versions, error: vErr } = await db()
+    .from('agent_versions')
+    .select('id, agent_id, version, model, enabled_tools, tool_budgets, max_iterations')
+    .in('agent_id', rows.map((r) => r.id))
+    .order('version', { ascending: false });
+  if (vErr) fail('listAgentsForTenant', vErr.message);
+  const latestByAgent = new Map<string, AgentVersionRow>();
+  for (const v of (versions as AgentVersionRow[]) ?? []) {
+    if (!latestByAgent.has(v.agent_id)) latestByAgent.set(v.agent_id, v);
+  }
+
+  return rows.map((r) => {
+    const v = latestByAgent.get(r.id);
+    return {
+      id: r.id,
+      name: r.name,
+      description: r.description,
+      scope: r.tenant_id === null ? 'global' : 'private',
+      latest: v
+        ? {
+            versionId: v.id,
+            version: v.version,
+            model: v.model,
+            enabledTools: v.enabled_tools ?? [],
+            toolBudgets: v.tool_budgets ?? null,
+            maxIterations: v.max_iterations,
+          }
+        : null,
+    };
+  });
+}
+
+/**
+ * Create a tenant-PRIVATE agent version. If the tenant already has an agent with
+ * this name, append the next immutable version to it; otherwise create the agent
+ * (tenant_id = this tenant) and its version 1. Only ever writes tenant-private
+ * rows — a tenant cannot create or modify a platform-global agent through this.
+ * Returns the ids + assigned version number.
+ */
+export async function createAgentVersion(
+  tenantId: string,
+  spec: {
+    name: string;
+    description?: string | null;
+    model: string;
+    systemPrompt: string;
+    enabledTools: string[];
+    toolBudgets: Record<string, number> | null;
+    maxIterations: number;
+  },
+): Promise<{ agentId: string; versionId: string; version: number }> {
+  const { data: existing, error: aErr } = await db()
+    .from('agents')
+    .select('id')
+    .eq('tenant_id', tenantId)
+    .eq('name', spec.name)
+    .maybeSingle();
+  if (aErr) fail('createAgentVersion', aErr.message);
+
+  let agentId: string;
+  if (existing) {
+    agentId = (existing as { id: string }).id;
+  } else {
+    const { data: inserted, error: iErr } = await db()
+      .from('agents')
+      .insert({ tenant_id: tenantId, name: spec.name, description: spec.description ?? null })
+      .select('id')
+      .single();
+    if (iErr) fail('createAgentVersion', iErr.message);
+    agentId = (inserted as { id: string }).id;
+  }
+
+  const { data: latest, error: lvErr } = await db()
+    .from('agent_versions')
+    .select('version')
+    .eq('agent_id', agentId)
+    .order('version', { ascending: false })
+    .limit(1);
+  if (lvErr) fail('createAgentVersion', lvErr.message);
+  const nextVersion = ((latest as Array<{ version: number }>) ?? [])[0]?.version + 1 || 1;
+
+  const { data: vRow, error: vInsErr } = await db()
+    .from('agent_versions')
+    .insert({
+      agent_id: agentId,
+      version: nextVersion,
+      model: spec.model,
+      system_prompt: spec.systemPrompt,
+      enabled_tools: spec.enabledTools,
+      tool_budgets: spec.toolBudgets,
+      max_iterations: spec.maxIterations,
+    })
+    .select('id')
+    .single();
+  if (vInsErr) fail('createAgentVersion', vInsErr.message);
+  return { agentId, versionId: (vRow as { id: string }).id, version: nextVersion };
+}
+
 // ---- runs ----
+
+/** The tenant's recent runs (newest first) for the console's run history. */
+export async function listRuns(
+  tenantId: string,
+  limit = 50,
+): Promise<Array<Pick<RunRow, 'id' | 'agent_name' | 'status' | 'tainted' | 'task' | 'created_at' | 'agent_version_id'>>> {
+  const { data, error } = await db()
+    .from('runs')
+    .select('id, agent_name, status, tainted, task, created_at, agent_version_id')
+    .eq('tenant_id', tenantId)
+    .order('created_at', { ascending: false })
+    .limit(limit);
+  if (error) fail('listRuns', error.message);
+  return (data as Array<Pick<RunRow, 'id' | 'agent_name' | 'status' | 'tainted' | 'task' | 'created_at' | 'agent_version_id'>>) ?? [];
+}
 
 export async function insertRun(
   tenantId: string,

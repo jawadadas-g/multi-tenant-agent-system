@@ -7,3 +7,4 @@ temporal.db-*
 # Supabase local dev artifacts
 supabase/.branches
 supabase/.temp
+.playwright-mcp/

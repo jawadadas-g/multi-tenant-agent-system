@@ -1,0 +1,655 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MAS Console</title>
+<style>
+  /* ============================================================
+     MAS Console — an instrument panel for driving agents.
+     Deep-slate control surface; monospace readouts for machine I/O;
+     disciplined signal colours (amber = attention/gate, teal = ok,
+     rose = error/denied, orange = taint, periwinkle = tool activity).
+     Signature: the approval-gate panel that halts a run for sign-off.
+     ============================================================ */
+  :root {
+    --bg: #0d1320;
+    --panel: #141d2f;
+    --raised: #1b2740;
+    --line: #283449;
+    --line-soft: #1e293b;
+    --ink: #e8eef8;
+    --muted: #93a1b8;
+    --faint: #64748b;
+    --accent: #f5b544;      /* amber — primary action + the gate */
+    --accent-ink: #1a1204;
+    --ok: #40d6a3;
+    --tool: #7aa2f7;
+    --taint: #ff9f45;
+    --error: #f2647b;
+    --radius: 10px;
+    --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --shadow: 0 8px 30px rgba(0,0,0,.35);
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #eef1f6; --panel: #ffffff; --raised: #f4f6fa; --line: #d5dbe6;
+      --line-soft: #e3e8f0; --ink: #131a26; --muted: #55627a; --faint: #8a95a8;
+      --accent: #b9791a; --accent-ink: #fff6e6; --ok: #12936a; --tool: #3861c6;
+      --taint: #c15a10; --error: #c62f4e; --shadow: 0 8px 24px rgba(20,30,50,.12);
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font-family: var(--sans); font-size: 14px; line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .eyebrow {
+    font-family: var(--mono); font-size: 10.5px; letter-spacing: .18em;
+    text-transform: uppercase; color: var(--faint); font-weight: 600;
+  }
+  h1, h2, h3 { margin: 0; font-weight: 650; letter-spacing: -.01em; }
+  code, pre, .mono { font-family: var(--mono); }
+  a { color: var(--tool); }
+
+  /* ---- App shell ---- */
+  .app { display: grid; grid-template-columns: 248px 1fr; min-height: 100vh; }
+  .rail {
+    background: var(--panel); border-right: 1px solid var(--line);
+    padding: 20px 16px; display: flex; flex-direction: column; gap: 22px; position: sticky; top: 0; height: 100vh;
+  }
+  .brand { display: flex; align-items: baseline; gap: 9px; }
+  .brand .lamp { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); align-self: center; }
+  .brand b { font-size: 15px; letter-spacing: .02em; }
+  .brand span { font-family: var(--mono); font-size: 10px; letter-spacing: .16em; color: var(--faint); text-transform: uppercase; }
+
+  .nav { display: flex; flex-direction: column; gap: 3px; }
+  .nav button {
+    all: unset; cursor: pointer; padding: 9px 11px; border-radius: 8px; color: var(--muted);
+    font-weight: 550; display: flex; align-items: center; gap: 10px; transition: background .12s, color .12s;
+  }
+  .nav button:hover { background: var(--raised); color: var(--ink); }
+  .nav button.active { background: var(--raised); color: var(--ink); box-shadow: inset 2px 0 0 var(--accent); }
+  .nav button .k { font-family: var(--mono); font-size: 11px; color: var(--faint); }
+  .nav button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .who { margin-top: auto; border-top: 1px solid var(--line-soft); padding-top: 14px; font-size: 12px; }
+  .who .slug { font-family: var(--mono); color: var(--ink); font-size: 13px; }
+  .who .lede { color: var(--faint); }
+  .who button { all: unset; cursor: pointer; color: var(--tool); font-size: 12px; margin-top: 6px; }
+  .who button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* ---- Main ---- */
+  .main { padding: 30px 34px 60px; max-width: 980px; }
+  .view-head { margin-bottom: 22px; }
+  .view-head h2 { font-size: 22px; margin-top: 5px; }
+  .view-head p { color: var(--muted); margin: 6px 0 0; max-width: 62ch; }
+
+  .panel {
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 20px; margin-bottom: 18px;
+  }
+  .panel > .phead { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+
+  /* ---- Forms ---- */
+  label.field { display: block; margin-bottom: 16px; }
+  label.field > .lab { display: block; font-weight: 600; margin-bottom: 6px; font-size: 13px; }
+  label.field > .hint { color: var(--faint); font-weight: 400; font-size: 12px; }
+  input[type=text], input[type=number], textarea, select {
+    width: 100%; background: var(--raised); border: 1px solid var(--line); color: var(--ink);
+    border-radius: 8px; padding: 10px 12px; font: inherit; font-size: 14px;
+  }
+  textarea { min-height: 92px; resize: vertical; font-family: var(--sans); }
+  input:focus, textarea:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-color: transparent; }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+
+  .btn {
+    all: unset; cursor: pointer; background: var(--accent); color: var(--accent-ink);
+    font-weight: 650; padding: 10px 18px; border-radius: 8px; display: inline-flex; align-items: center; gap: 8px;
+    transition: transform .08s, filter .12s;
+  }
+  .btn:hover { filter: brightness(1.06); }
+  .btn:active { transform: translateY(1px); }
+  .btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .btn[disabled] { opacity: .5; cursor: not-allowed; }
+  .btn.ghost { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+  .btn.danger { background: transparent; color: var(--error); border: 1px solid var(--error); }
+  .btn.ok { background: var(--ok); color: #05231a; }
+
+  /* ---- Tool picker ---- */
+  .toolgroup { margin-bottom: 14px; }
+  .toolgroup > .eyebrow { margin-bottom: 8px; display: block; }
+  .tool {
+    display: flex; gap: 11px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--line-soft);
+    border-radius: 8px; margin-bottom: 7px; background: var(--raised); cursor: pointer;
+  }
+  .tool:has(input:checked) { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .tool input { margin-top: 3px; accent-color: var(--accent); }
+  .tool .tname { font-family: var(--mono); font-weight: 600; font-size: 13px; }
+  .tool .tdesc { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+  .tool .tmeta { display: flex; gap: 6px; margin-top: 7px; flex-wrap: wrap; }
+
+  /* ---- Badges ---- */
+  .badge {
+    font-family: var(--mono); font-size: 10px; letter-spacing: .06em; text-transform: uppercase;
+    padding: 2px 7px; border-radius: 5px; border: 1px solid var(--line); color: var(--muted); font-weight: 600; white-space: nowrap;
+  }
+  .badge.read { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
+  .badge.gated { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
+  .badge.write { color: var(--tool); border-color: color-mix(in srgb, var(--tool) 45%, transparent); }
+  .badge.taint { color: var(--taint); border-color: color-mix(in srgb, var(--taint) 55%, transparent); }
+  .badge.host { color: var(--muted); }
+  .badge.platform { color: var(--tool); border-color: color-mix(in srgb, var(--tool) 40%, transparent); }
+  .badge.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
+  .badge.error, .badge.denied { color: var(--error); border-color: color-mix(in srgb, var(--error) 45%, transparent); }
+
+  /* ---- Agent + run list rows ---- */
+  .listrow {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px 14px;
+    border: 1px solid var(--line-soft); border-radius: 9px; margin-bottom: 8px; background: var(--raised);
+  }
+  .listrow .title { font-weight: 600; }
+  .listrow .sub { color: var(--faint); font-size: 12px; font-family: var(--mono); margin-top: 2px; }
+  .listrow .rt { display: flex; align-items: center; gap: 8px; }
+  .clickable { cursor: pointer; }
+  .clickable:hover { border-color: var(--accent); }
+
+  /* ---- Run header / status ---- */
+  .runhead { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
+  .status { display: inline-flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 12px; font-weight: 600; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .status.live .dot { background: var(--accent); animation: pulse 1.3s ease-in-out infinite; }
+  .status.completed .dot { background: var(--ok); }
+  .status.failed .dot, .status.capped .dot { background: var(--error); }
+  .status.awaiting_approval .dot { background: var(--accent); animation: pulse 1.3s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; transform: scale(1);} 50% { opacity: .35; transform: scale(.8);} }
+
+  .taintstrip {
+    display: flex; gap: 10px; align-items: flex-start; padding: 11px 14px; border-radius: 9px; margin: 14px 0;
+    background: color-mix(in srgb, var(--taint) 12%, var(--panel)); border: 1px solid color-mix(in srgb, var(--taint) 50%, transparent); color: var(--ink);
+  }
+  .taintstrip b { color: var(--taint); }
+
+  /* ---- Timeline (the run trace) ---- */
+  .trace { margin-top: 10px; }
+  .ev { display: grid; grid-template-columns: 26px 1fr; gap: 10px; padding: 6px 0; animation: slidein .22s ease; }
+  @keyframes slidein { from { opacity: 0; transform: translateY(4px);} to { opacity: 1; transform: none;} }
+  .ev .gutter { display: flex; justify-content: center; padding-top: 2px; }
+  .ev .mark { width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--line); background: var(--panel); }
+  .ev.user .mark { border-color: var(--muted); }
+  .ev.assistant .mark { border-color: var(--ink); background: var(--ink); }
+  .ev.tooluse .mark { border-color: var(--tool); }
+  .ev.toolresult .mark { background: var(--tool); border-color: var(--tool); }
+  .ev.approval .mark { background: var(--accent); border-color: var(--accent); }
+  .ev.status .mark { width: 5px; height: 5px; margin-top: 3px; background: var(--faint); border: none; }
+  .ev .lab { font-family: var(--mono); font-size: 11px; letter-spacing: .05em; text-transform: uppercase; color: var(--faint); margin-bottom: 3px; display: flex; gap: 8px; align-items: center; }
+  .ev .body { }
+  .ev.assistant .body { white-space: pre-wrap; }
+  .ev.status .lab { text-transform: none; color: var(--faint); font-size: 11px; }
+  .io {
+    font-family: var(--mono); font-size: 12px; background: var(--raised); border: 1px solid var(--line-soft);
+    border-radius: 7px; padding: 9px 11px; white-space: pre-wrap; word-break: break-word; overflow-x: auto; margin-top: 2px; color: var(--ink);
+  }
+  .io.result { max-height: 240px; overflow: auto; }
+  details.io-d > summary { cursor: pointer; font-family: var(--mono); font-size: 12px; color: var(--tool); list-style: none; }
+  details.io-d > summary::-webkit-details-marker { display: none; }
+  details.io-d > summary::before { content: "▸ "; }
+  details.io-d[open] > summary::before { content: "▾ "; }
+
+  /* ---- The signature: approval gate ---- */
+  .gate {
+    border: 1px solid var(--accent); border-radius: var(--radius); background: color-mix(in srgb, var(--accent) 9%, var(--panel));
+    padding: 20px; margin: 18px 0; box-shadow: var(--shadow); animation: gatein .3s cubic-bezier(.2,.7,.3,1);
+  }
+  @keyframes gatein { from { opacity: 0; transform: translateY(8px) scale(.99);} to { opacity: 1; transform: none;} }
+  .gate .ghead { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
+  .gate .ghead h3 { font-size: 16px; }
+  .gate .lede { color: var(--muted); margin: 0 0 14px; }
+  .gate .proposal { margin-bottom: 16px; }
+  .gate .ptool { font-family: var(--mono); font-weight: 700; font-size: 14px; margin-bottom: 6px; }
+  .gate .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .gate .reason { flex: 1 1 200px; }
+
+  .finalanswer { border-left: 3px solid var(--ok); padding: 4px 0 4px 16px; margin-top: 16px; white-space: pre-wrap; }
+
+  .final-final { }
+  .empty { color: var(--faint); text-align: center; padding: 40px 20px; border: 1px dashed var(--line); border-radius: var(--radius); }
+
+  /* ---- Connect overlay ---- */
+  .overlay { position: fixed; inset: 0; background: rgba(6,10,18,.72); display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 50; backdrop-filter: blur(3px); }
+  .connect { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 30px; max-width: 440px; width: 100%; box-shadow: var(--shadow); }
+  .connect .lamp-big { width: 12px; height: 12px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 16px var(--accent); margin-bottom: 16px; }
+  .connect h2 { font-size: 20px; }
+  .connect p { color: var(--muted); margin: 8px 0 18px; }
+  .connect .err { color: var(--error); font-size: 13px; margin-top: 10px; min-height: 18px; }
+
+  /* ---- Toast ---- */
+  #toast { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); background: var(--raised); border: 1px solid var(--line); color: var(--ink); padding: 11px 18px; border-radius: 9px; box-shadow: var(--shadow); opacity: 0; transition: opacity .2s, transform .2s; pointer-events: none; z-index: 60; font-size: 13px; }
+  #toast.show { opacity: 1; transform: translateX(-50%) translateY(-4px); }
+  #toast.err { border-color: var(--error); color: var(--error); }
+
+  .hidden { display: none !important; }
+  .spin { display: inline-block; width: 12px; height: 12px; border: 2px solid var(--accent-ink); border-top-color: transparent; border-radius: 50%; animation: sp .7s linear infinite; }
+  @keyframes sp { to { transform: rotate(360deg);} }
+
+  @media (max-width: 720px) {
+    .app { grid-template-columns: 1fr; }
+    .rail { position: static; height: auto; flex-direction: row; flex-wrap: wrap; align-items: center; }
+    .nav { flex-direction: row; }
+    .who { margin: 0 0 0 auto; border: none; padding: 0; }
+    .main { padding: 20px 16px 50px; }
+    .row2 { grid-template-columns: 1fr; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+  <!-- Connect gate -->
+  <div class="overlay" id="connect-overlay">
+    <div class="connect">
+      <div class="lamp-big"></div>
+      <div class="eyebrow">MAS &middot; agent operations</div>
+      <h2>Connect to the platform</h2>
+      <p>Paste a tenant API key to drive the platform as that tenant. Local keys are printed once by <code>npm&nbsp;run&nbsp;seed</code> into <code>seed-keys.txt</code>.</p>
+      <input type="text" id="key-input" placeholder="mas_acme-energy_…" autocomplete="off" spellcheck="false" />
+      <div class="err" id="connect-err"></div>
+      <div style="margin-top:16px"><button class="btn" id="connect-btn">Connect</button></div>
+    </div>
+  </div>
+
+  <!-- App -->
+  <div class="app hidden" id="app">
+    <aside class="rail">
+      <div class="brand"><span class="lamp"></span><b>MAS</b><span>console</span></div>
+      <nav class="nav" id="nav">
+        <button data-view="run" class="active">Run <span class="k">a run</span></button>
+        <button data-view="build">Build <span class="k">an agent</span></button>
+        <button data-view="history">History <span class="k">past runs</span></button>
+      </nav>
+      <div class="who">
+        <div class="lede eyebrow">Connected as</div>
+        <div class="slug" id="who-slug">—</div>
+        <button id="switch-key">Switch key</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- RUN -->
+      <section id="view-run">
+        <div class="view-head">
+          <div class="eyebrow">Operate</div>
+          <h2>Start a run</h2>
+          <p>Give an agent a task and watch it work — reading data, calling tools, and pausing for your sign-off before anything consequential.</p>
+        </div>
+        <div class="panel">
+          <label class="field">
+            <span class="lab">Agent</span>
+            <select id="run-agent"></select>
+          </label>
+          <label class="field">
+            <span class="lab">Task</span>
+            <textarea id="run-task" placeholder="e.g. Analyze my product performance, find the slow movers, and launch a promotional campaign for them."></textarea>
+          </label>
+          <button class="btn" id="run-start">Start run</button>
+        </div>
+        <div id="run-live"></div>
+      </section>
+
+      <!-- BUILD -->
+      <section id="view-build" class="hidden">
+        <div class="view-head">
+          <div class="eyebrow">Configure</div>
+          <h2>Build an agent</h2>
+          <p>Define a private agent: its model, its operating instructions, and exactly which tools it may use. Saving creates a new immutable version pinned to future runs.</p>
+        </div>
+        <div class="panel">
+          <div class="row2">
+            <label class="field"><span class="lab">Name</span><input type="text" id="b-name" placeholder="my-assistant" autocomplete="off" /></label>
+            <label class="field"><span class="lab">Model <span class="hint">— defaults to the platform model</span></span><input type="text" id="b-model" placeholder="claude-sonnet-4-6" autocomplete="off" /></label>
+          </div>
+          <label class="field">
+            <span class="lab">System prompt <span class="hint">— the agent's operating instructions</span></span>
+            <textarea id="b-prompt" placeholder="You are a helpful assistant. Use your tools to…"></textarea>
+          </label>
+          <div class="field">
+            <span class="lab">Tools <span class="hint">— tick the tools this agent may use</span></span>
+            <div id="b-tools"></div>
+          </div>
+          <div class="row2">
+            <label class="field"><span class="lab">Web budget <span class="hint">— shared cap for web_search + fetch_url (cost 2 each). Blank = unlimited.</span></span><input type="number" id="b-webbudget" min="0" step="1" placeholder="6" /></label>
+            <label class="field"><span class="lab">Max iterations</span><input type="number" id="b-maxiter" min="1" max="50" step="1" placeholder="10" /></label>
+          </div>
+          <button class="btn" id="b-save">Save agent</button>
+        </div>
+      </section>
+
+      <!-- HISTORY -->
+      <section id="view-history" class="hidden">
+        <div class="view-head">
+          <div class="eyebrow">Audit</div>
+          <h2>Past runs</h2>
+          <p>Every run this tenant has started. Open one to replay its full trace.</p>
+        </div>
+        <div class="panel"><div id="runs-list"></div></div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast"></div>
+
+<script>
+/* ---------------- state + api ---------------- */
+const S = { key: localStorage.getItem('mas.key') || '', tenant: null, tools: [], agents: [], streamAbort: null };
+
+function authHeaders(json) {
+  const h = { authorization: 'Bearer ' + S.key };
+  if (json) h['content-type'] = 'application/json';
+  return h;
+}
+async function api(method, path, body) {
+  const res = await fetch(path, {
+    method,
+    headers: authHeaders(body !== undefined),
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  let json = null;
+  try { json = await res.json(); } catch {}
+  if (res.status === 401) { disconnect('That key wasn’t accepted. Check it and try again.'); throw new Error('unauthorized'); }
+  return { status: res.status, json };
+}
+function toast(msg, isErr) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.className = 'show' + (isErr ? ' err' : '');
+  clearTimeout(toast._t); toast._t = setTimeout(() => (t.className = ''), 3200);
+}
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>]/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;' }[c])); }
+function pretty(v) { try { return typeof v === 'string' ? v : JSON.stringify(v, null, 2); } catch { return String(v); } }
+
+/* ---------------- connect / disconnect ---------------- */
+function disconnect(err) {
+  S.key = ''; localStorage.removeItem('mas.key'); S.tenant = null;
+  if (S.streamAbort) { S.streamAbort.abort(); S.streamAbort = null; }
+  document.getElementById('app').classList.add('hidden');
+  document.getElementById('connect-overlay').classList.remove('hidden');
+  document.getElementById('connect-err').textContent = err || '';
+  const inp = document.getElementById('key-input'); inp.value = S.key; inp.focus();
+}
+async function connect(key) {
+  S.key = key.trim();
+  if (!S.key) { document.getElementById('connect-err').textContent = 'Enter a key.'; return; }
+  const btn = document.getElementById('connect-btn'); btn.disabled = true; btn.innerHTML = '<span class="spin"></span>';
+  try {
+    const me = await api('GET', '/me');
+    if (me.status !== 200) { document.getElementById('connect-err').textContent = 'That key wasn’t accepted.'; return; }
+    localStorage.setItem('mas.key', S.key);
+    S.tenant = me.json;
+    document.getElementById('who-slug').textContent = me.json.slug;
+    document.getElementById('connect-overlay').classList.add('hidden');
+    document.getElementById('app').classList.remove('hidden');
+    await Promise.all([loadTools(), loadAgents()]);
+    show('run');
+  } catch (e) { /* 401 handled in api() */ }
+  finally { btn.disabled = false; btn.textContent = 'Connect'; }
+}
+
+/* ---------------- data loads ---------------- */
+async function loadTools() {
+  const r = await api('GET', '/tools'); S.tools = (r.json && r.json.tools) || []; renderToolPicker();
+}
+async function loadAgents() {
+  const r = await api('GET', '/agents'); S.agents = (r.json && r.json.agents) || []; renderAgentSelect();
+}
+
+/* ---------------- BUILD view ---------------- */
+function renderToolPicker() {
+  const host = S.tools.filter(t => t.category === 'host');
+  const plat = S.tools.filter(t => t.category === 'platform');
+  const group = (title, arr) => arr.length ? (
+    '<div class="toolgroup"><span class="eyebrow">' + title + '</span>' +
+    arr.map(t => (
+      '<label class="tool"><input type="checkbox" value="' + esc(t.name) + '" />' +
+      '<span><span class="tname">' + esc(t.name) + '</span>' +
+      '<div class="tdesc">' + esc(t.description) + '</div>' +
+      '<div class="tmeta"><span class="badge ' + esc(t.risk) + '">' + esc(t.risk) + '</span>' +
+      (t.budget_group ? '<span class="badge">budget: ' + esc(t.budget_group) + ' &middot; cost ' + esc(t.cost_weight) + '</span>' : '') +
+      (t.taints ? '<span class="badge taint">taints</span>' : '') +
+      '</div></span></label>'
+    )).join('') + '</div>'
+  ) : '';
+  document.getElementById('b-tools').innerHTML = group('Host tools — the tenant’s systems', host) + group('Platform tools — provided to every agent', plat);
+}
+async function saveAgent() {
+  const name = document.getElementById('b-name').value.trim();
+  const system_prompt = document.getElementById('b-prompt').value.trim();
+  const model = document.getElementById('b-model').value.trim();
+  const enabled_tools = [...document.querySelectorAll('#b-tools input:checked')].map(i => i.value);
+  const wb = document.getElementById('b-webbudget').value.trim();
+  const mi = document.getElementById('b-maxiter').value.trim();
+  if (!name) return toast('Give the agent a name.', true);
+  if (!system_prompt) return toast('Write a system prompt.', true);
+  if (!enabled_tools.length) return toast('Pick at least one tool.', true);
+  const body = { name, system_prompt, enabled_tools };
+  if (model) body.model = model;
+  if (wb !== '') body.tool_budgets = { web: Number(wb) };
+  if (mi !== '') body.max_iterations = Number(mi);
+  const btn = document.getElementById('b-save'); btn.disabled = true;
+  try {
+    const r = await api('POST', '/agents', body);
+    if (r.status === 201) {
+      toast('Saved ' + r.json.agent.name + ' v' + r.json.version.version);
+      await loadAgents();
+      document.getElementById('run-agent').value = r.json.agent.name;
+      show('run');
+    } else {
+      toast((r.json && r.json.detail) || (r.json && r.json.error) || 'Could not save the agent.', true);
+    }
+  } finally { btn.disabled = false; }
+}
+
+/* ---------------- RUN view ---------------- */
+function renderAgentSelect() {
+  const sel = document.getElementById('run-agent');
+  if (!S.agents.length) { sel.innerHTML = '<option value="">No agents — build one first</option>'; return; }
+  sel.innerHTML = S.agents.map(a => {
+    const v = a.latest ? ' · v' + a.latest.version + ' · ' + a.latest.enabledTools.length + ' tools' : ' · no version';
+    return '<option value="' + esc(a.name) + '">' + esc(a.name) + ' [' + a.scope + ']' + v + '</option>';
+  }).join('');
+}
+async function startRun() {
+  const agent_name = document.getElementById('run-agent').value;
+  const task = document.getElementById('run-task').value.trim();
+  if (!agent_name) return toast('Pick an agent.', true);
+  if (!task) return toast('Give the agent a task.', true);
+  const btn = document.getElementById('run-start'); btn.disabled = true;
+  try {
+    const r = await api('POST', '/runs', { agent_name, task });
+    if (r.status === 201) { openRun(r.json.run_id); }
+    else { toast((r.json && r.json.detail) || 'Could not start the run.', true); }
+  } finally { btn.disabled = false; }
+}
+
+/* ---------------- live run view + SSE ---------------- */
+const RUN = { id: null, events: new Map(), run: null, pending: [], ended: false };
+function openRun(runId) {
+  if (S.streamAbort) S.streamAbort.abort();
+  RUN.id = runId; RUN.events = new Map(); RUN.run = null; RUN.pending = []; RUN.ended = false;
+  show('run');
+  document.getElementById('run-live').innerHTML = '<div class="panel"><div class="status live"><span class="dot"></span>connecting…</div></div>';
+  streamRun(runId);
+}
+async function streamRun(runId) {
+  const ctrl = new AbortController(); S.streamAbort = ctrl;
+  try {
+    const res = await fetch('/runs/' + runId + '/stream', { headers: authHeaders(false), signal: ctrl.signal });
+    if (res.status === 401) return disconnect('Session expired — reconnect.');
+    if (!res.ok) { document.getElementById('run-live').innerHTML = '<div class="panel"><div class="empty">Could not open the run stream (' + res.status + ').</div></div>'; return; }
+    const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const parts = buf.split('\n\n'); buf = parts.pop();
+      for (const p of parts) {
+        const line = p.split('\n').find(l => l.startsWith('data:'));
+        if (!line) continue;
+        try { onFrame(JSON.parse(line.slice(5).trim())); } catch {}
+      }
+    }
+  } catch (e) {
+    if (ctrl.signal.aborted) return; // deliberate switch
+    // network drop — reflect and let the user reopen
+    if (RUN.id === runId && !RUN.ended) renderLive('(stream disconnected)');
+  }
+}
+function onFrame(f) {
+  if (f.kind === 'update') {
+    if (f.run) RUN.run = f.run;
+    if (Array.isArray(f.events)) for (const e of f.events) RUN.events.set(e.seq, e);
+    RUN.pending = f.pending_approvals || [];
+    renderLive();
+  } else if (f.kind === 'done') {
+    RUN.ended = true; renderLive();
+  } else if (f.kind === 'error') {
+    renderLive('(' + (f.error || 'stream error') + ')');
+  }
+}
+
+const EVLAB = { 'user.message':'Task', 'agent.message':'Agent', 'agent.tool_use':'Tool call', 'agent.tool_result':'Tool result', 'approval':'Decision', 'status':'' };
+function renderEvent(e) {
+  const c = e.content || {};
+  if (e.type === 'user.message') {
+    return row('user', 'Task', esc(c.text || ''));
+  }
+  if (e.type === 'agent.message') {
+    const blocks = Array.isArray(c.content) ? c.content : [];
+    const text = blocks.filter(b => b && b.type === 'text').map(b => b.text || '').join('\n').trim();
+    if (!text) return ''; // tool_use blocks are shown via their own events
+    return row('assistant', 'Agent', esc(text));
+  }
+  if (e.type === 'agent.tool_use') {
+    return row('tooluse', '→ ' + esc(c.tool_name), ioBlock(pretty(c.input), false));
+  }
+  if (e.type === 'agent.tool_result') {
+    const oc = c.outcome || 'ok';
+    const lab = '← ' + esc(c.tool_name) + ' <span class="badge ' + esc(oc) + '">' + esc(oc) + '</span>';
+    return row('toolresult', lab, ioBlock(pretty(c.content), true));
+  }
+  if (e.type === 'approval') {
+    const ok = c.approved;
+    const lab = (ok ? '✓ approved ' : '✗ rejected ') + esc(c.tool_name);
+    return row('approval', lab, c.reason ? '<span style="color:var(--muted)">reason: ' + esc(c.reason) + '</span>' : '');
+  }
+  if (e.type === 'status') {
+    const st = c.status || '';
+    if (['awaiting_approval','completed','capped','failed'].includes(st)) return row('status', st.replace('_',' '), '');
+    return '';
+  }
+  return '';
+}
+function row(cls, lab, bodyHtml) {
+  return '<div class="ev ' + cls + '"><div class="gutter"><span class="mark"></span></div>' +
+    '<div><div class="lab">' + lab + '</div>' + (bodyHtml ? '<div class="body">' + bodyHtml + '</div>' : '') + '</div></div>';
+}
+function ioBlock(text, collapsible) {
+  if (collapsible && text.length > 400) {
+    return '<details class="io-d"><summary>' + esc(text.length) + ' chars</summary><div class="io result">' + esc(text) + '</div></details>';
+  }
+  return '<div class="io' + (collapsible ? ' result' : '') + '">' + esc(text) + '</div>';
+}
+function renderLive(note) {
+  const run = RUN.run || { status: 'queued', tainted: false };
+  const evs = [...RUN.events.values()].sort((a, b) => a.seq - b.seq);
+  const live = !RUN.ended && !['completed','capped','failed'].includes(run.status);
+  const statusCls = live ? 'live' : run.status;
+
+  let html = '<div class="panel">';
+  html += '<div class="runhead">';
+  html += '<span class="status ' + statusCls + '"><span class="dot"></span>' + esc(run.status) + '</span>';
+  html += '<span class="eyebrow">' + esc(run.agent_name || '') + '</span>';
+  if (run.tainted) html += '<span class="badge taint">tainted</span>';
+  if (note) html += '<span style="color:var(--error);font-size:12px">' + esc(note) + '</span>';
+  html += '</div>';
+
+  if (run.tainted) {
+    html += '<div class="taintstrip"><span>⚠</span><div><b>External content ingested.</b> This run has read untrusted web pages. Scrutinize any proposal below for instructions that may have been injected into that content.</div></div>';
+  }
+
+  // The gate — the signature moment.
+  if (RUN.pending && RUN.pending.length) {
+    html += '<div class="gate"><div class="ghead"><span class="badge gated">gated</span><h3>Awaiting your approval</h3></div>';
+    html += '<p class="lede">The agent wants to run ' + (RUN.pending.length > 1 ? 'these gated tools' : 'a gated tool') + '. Review the exact call, then approve or reject.</p>';
+    for (const p of RUN.pending) {
+      const input = p.proposal && p.proposal.input !== undefined ? p.proposal.input : p.proposal;
+      html += '<div class="proposal"><div class="ptool">' + esc(p.tool_name) + '</div>' + ioBlock(pretty(input), false) +
+        '<div class="actions" style="margin-top:12px">' +
+        '<button class="btn ok" data-approve="' + esc(p.tool_use_id) + '">Approve</button>' +
+        '<input class="reason" type="text" placeholder="reason (optional)" data-reason="' + esc(p.tool_use_id) + '" />' +
+        '<button class="btn danger" data-reject="' + esc(p.tool_use_id) + '">Reject</button>' +
+        '</div></div>';
+    }
+    html += '</div>';
+  }
+
+  // Final answer
+  if (RUN.ended && run.final_answer) {
+    html += '<div class="finalanswer">' + esc(run.final_answer) + '</div>';
+  }
+  html += '</div>';
+
+  // Trace
+  const rows = evs.map(renderEvent).filter(Boolean).join('');
+  html += '<div class="panel"><div class="phead"><span class="eyebrow">Run trace</span><span class="badge">' + evs.length + ' events</span></div>' +
+    '<div class="trace">' + (rows || '<div class="empty">Waiting for the first event…</div>') + '</div></div>';
+
+  const el = document.getElementById('run-live'); el.innerHTML = html;
+  el.querySelectorAll('[data-approve]').forEach(b => b.onclick = () => decide(b.getAttribute('data-approve'), true));
+  el.querySelectorAll('[data-reject]').forEach(b => b.onclick = () => decide(b.getAttribute('data-reject'), false));
+}
+async function decide(toolUseId, approved) {
+  const reasonEl = document.querySelector('[data-reason="' + CSS.escape(toolUseId) + '"]');
+  const reason = reasonEl ? reasonEl.value.trim() : '';
+  const body = { tool_use_id: toolUseId };
+  if (reason) body.reason = reason;
+  const r = await api('POST', '/runs/' + RUN.id + '/' + (approved ? 'approve' : 'reject'), body);
+  if (r.status === 200) toast(approved ? 'Approved — the agent will proceed.' : 'Rejected — the agent will wrap up.');
+  else toast((r.json && r.json.error) || 'Decision failed.', true);
+}
+
+/* ---------------- HISTORY view ---------------- */
+async function loadRuns() {
+  const r = await api('GET', '/runs'); const runs = (r.json && r.json.runs) || [];
+  const el = document.getElementById('runs-list');
+  if (!runs.length) { el.innerHTML = '<div class="empty">No runs yet. Start one from the Run tab.</div>'; return; }
+  el.innerHTML = runs.map(run => (
+    '<div class="listrow clickable" data-run="' + esc(run.id) + '">' +
+    '<div><div class="title">' + esc((run.task || '').slice(0, 90)) + ((run.task || '').length > 90 ? '…' : '') + '</div>' +
+    '<div class="sub">' + esc(run.agent_name || '') + ' · ' + esc(run.id.slice(0, 8)) + '</div></div>' +
+    '<div class="rt">' + (run.tainted ? '<span class="badge taint">tainted</span>' : '') +
+    '<span class="badge ' + (['completed'].includes(run.status) ? 'ok' : ['failed','capped'].includes(run.status) ? 'error' : '') + '">' + esc(run.status) + '</span></div></div>'
+  )).join('');
+  el.querySelectorAll('[data-run]').forEach(rw => rw.onclick = () => openRun(rw.getAttribute('data-run')));
+}
+
+/* ---------------- navigation ---------------- */
+function show(view) {
+  for (const v of ['run','build','history']) document.getElementById('view-' + v).classList.toggle('hidden', v !== view);
+  document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('active', b.getAttribute('data-view') === view));
+  if (view === 'history') loadRuns();
+  if (view === 'build') renderToolPicker();
+}
+
+/* ---------------- wire up ---------------- */
+document.getElementById('connect-btn').onclick = () => connect(document.getElementById('key-input').value);
+document.getElementById('key-input').addEventListener('keydown', e => { if (e.key === 'Enter') connect(e.target.value); });
+document.getElementById('switch-key').onclick = () => disconnect('');
+document.getElementById('nav').addEventListener('click', e => { const b = e.target.closest('button'); if (b) show(b.getAttribute('data-view')); });
+document.getElementById('run-start').onclick = startRun;
+document.getElementById('b-save').onclick = saveAgent;
+
+if (S.key) connect(S.key); else disconnect('');
+</script>
+</body>
+</html>

@@ -19,11 +19,21 @@
 import '../config'; // loads .env first
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { Connection, Client } from '@temporalio/client';
 import { WorkflowNotFoundError } from '@temporalio/common';
 import { CONFIG } from '../config';
 import * as repos from '../db/repos';
+import { TOOL_CONTRACTS } from '../tools/contracts';
 import { approvalSignal } from '../workflows/signals';
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+const TERMINAL_STATUSES = new Set(['completed', 'capped', 'failed']);
+// The console single-page app (served at GET /console). Read per request so
+// editing it needs no gateway restart. Resolved from the package root (npm run
+// gateway runs with cwd = MAS/).
+const CONSOLE_HTML_PATH = path.resolve(process.cwd(), 'public', 'console.html');
 
 interface AuthedTenant {
   id: string;
@@ -264,6 +274,200 @@ function decisionHandler(approved: boolean) {
 }
 app.post('/runs/:id/approve', { preHandler: authenticate }, decisionHandler(true));
 app.post('/runs/:id/reject', { preHandler: authenticate }, decisionHandler(false));
+
+// ============================================================================
+// CONSOLE API — powers the local testing UI (src served at /console). Same
+// tenant-key auth as every other route; agents built here are tenant-PRIVATE.
+// ============================================================================
+
+// ---- GET /console — serve the single-page console (no auth; app shell) ----
+app.get('/console', async (_req, reply) => {
+  try {
+    const html = fs.readFileSync(CONSOLE_HTML_PATH, 'utf8');
+    return reply.header('content-type', 'text/html; charset=utf-8').send(html);
+  } catch {
+    return reply.code(500).send({ error: 'console_unavailable', detail: 'public/console.html not found' });
+  }
+});
+
+// ---- GET /me — the authed tenant (so the console can show who is connected) ----
+app.get('/me', { preHandler: authenticate }, async (req) => {
+  const t = req.tenant!;
+  return { slug: t.slug, name: t.name };
+});
+
+// ---- GET /tools — the tool catalog (pure contract metadata) for the picker ----
+app.get('/tools', { preHandler: authenticate }, async () => ({
+  tools: TOOL_CONTRACTS.map((c) => ({
+    name: c.name,
+    description: c.description,
+    risk: c.risk,
+    category: c.category,
+    budget_group: c.budgetGroup ?? null,
+    cost_weight: c.costWeight ?? 1,
+    taints: c.taints ?? false,
+  })),
+}));
+
+// ---- GET /agents — agents visible to the tenant (private + global) ----
+app.get('/agents', { preHandler: authenticate }, async (req) => ({
+  agents: await repos.listAgentsForTenant(req.tenant!.id),
+}));
+
+// ---- POST /agents — build (or version) a TENANT-PRIVATE agent ----
+app.post('/agents', { preHandler: authenticate }, async (req, reply) => {
+  const tenant = req.tenant!;
+  const body = (req.body ?? {}) as {
+    name?: unknown;
+    description?: unknown;
+    system_prompt?: unknown;
+    enabled_tools?: unknown;
+    model?: unknown;
+    tool_budgets?: unknown;
+    max_iterations?: unknown;
+  };
+
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const systemPrompt = typeof body.system_prompt === 'string' ? body.system_prompt.trim() : '';
+  if (!name) return reply.code(400).send({ error: 'name_required', detail: 'Provide a non-empty agent "name".' });
+  if (!systemPrompt) return reply.code(400).send({ error: 'system_prompt_required', detail: 'Provide a non-empty "system_prompt".' });
+
+  const enabledTools = Array.isArray(body.enabled_tools) ? body.enabled_tools.filter((t): t is string => typeof t === 'string') : [];
+  const known = new Set(TOOL_CONTRACTS.map((c) => c.name));
+  const unknown = enabledTools.filter((t) => !known.has(t));
+  if (unknown.length > 0) {
+    return reply.code(400).send({ error: 'unknown_tools', detail: `Unknown tools: ${unknown.join(', ')}.`, known: [...known] });
+  }
+
+  const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : CONFIG.model;
+  const maxIterations =
+    typeof body.max_iterations === 'number' && Number.isInteger(body.max_iterations) && body.max_iterations > 0
+      ? Math.min(body.max_iterations, 50)
+      : 10;
+
+  let toolBudgets: Record<string, number> | null = null;
+  if (body.tool_budgets && typeof body.tool_budgets === 'object' && !Array.isArray(body.tool_budgets)) {
+    const tb: Record<string, number> = {};
+    for (const [k, v] of Object.entries(body.tool_budgets as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) tb[k] = v;
+    }
+    if (Object.keys(tb).length > 0) toolBudgets = tb;
+  }
+
+  const result = await repos.createAgentVersion(tenant.id, {
+    name,
+    description: typeof body.description === 'string' ? body.description : null,
+    model,
+    systemPrompt,
+    enabledTools,
+    toolBudgets,
+    maxIterations,
+  });
+
+  await repos.appendAudit(tenant.id, {
+    actor: `tenant:${tenant.slug}`,
+    action: 'agent.version_created',
+    resourceType: 'agent',
+    resourceId: result.agentId,
+    detail: { name, version: result.version, enabled_tools: enabledTools, tool_budgets: toolBudgets },
+    dedupeKey: `${result.agentId}:agent.version_created:${result.version}`,
+  });
+
+  return reply.code(201).send({
+    agent: { id: result.agentId, name },
+    version: {
+      id: result.versionId,
+      version: result.version,
+      model,
+      enabled_tools: enabledTools,
+      tool_budgets: toolBudgets,
+      max_iterations: maxIterations,
+    },
+  });
+});
+
+// ---- GET /runs — the tenant's recent runs (history list) ----
+app.get('/runs', { preHandler: authenticate }, async (req) => ({
+  runs: await repos.listRuns(req.tenant!.id),
+}));
+
+// ---- GET /runs/:id/stream — SSE: replay events, then tail until terminal ----
+// EventSource can't set an Authorization header, so the console consumes this
+// with fetch() + a stream reader (which can). The server tails by polling
+// Supabase (~1s) — Realtime is excluded from the local stack — and closes on
+// terminal status, client disconnect, or a max-duration cap.
+app.get('/runs/:id/stream', { preHandler: authenticate }, async (req, reply) => {
+  const tenant = req.tenant!;
+  const { id } = req.params as { id: string };
+  if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+  const first = await repos.getRun(tenant.id, id);
+  if (!first) return reply.code(404).send({ error: 'not_found' });
+
+  reply.raw.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  reply.hijack();
+
+  let closed = false;
+  req.raw.on('close', () => {
+    closed = true;
+  });
+  const send = (payload: unknown): void => {
+    if (!closed) reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  const startedAt = Date.now();
+  const MAX_STREAM_MS = 15 * 60 * 1000;
+  let lastSeq = 0;
+  try {
+    for (;;) {
+      if (closed) break;
+      const run = await repos.getRun(tenant.id, id);
+      if (!run) {
+        send({ kind: 'error', error: 'run_gone' });
+        break;
+      }
+      const { events } = await repos.listEvents(tenant.id, id, { after: lastSeq, limit: 500 });
+      if (events.length > 0) lastSeq = events[events.length - 1].seq;
+      const pending = await repos.listPendingApprovals(tenant.id, id);
+      send({
+        kind: 'update',
+        run: {
+          status: run.status,
+          tainted: run.tainted,
+          final_answer: run.final_answer,
+          agent_name: run.agent_name,
+          agent_version_id: run.agent_version_id,
+          task: run.task,
+        },
+        events: events.map((e) => ({ seq: e.seq, type: e.type, content: e.content, created_at: e.created_at })),
+        pending_approvals: pending.map((p) => ({
+          tool_use_id: p.tool_use_id,
+          tool_name: p.tool_name,
+          proposal: p.proposal,
+          tainted: run.tainted,
+          requested_at: p.requested_at,
+        })),
+      });
+      if (TERMINAL_STATUSES.has(run.status)) {
+        send({ kind: 'done', status: run.status });
+        break;
+      }
+      if (Date.now() - startedAt > MAX_STREAM_MS) {
+        send({ kind: 'done', status: run.status, timeout: true });
+        break;
+      }
+      await sleep(1000);
+    }
+  } catch (err) {
+    send({ kind: 'error', error: err instanceof Error ? err.message : 'stream_error' });
+  } finally {
+    if (!closed) reply.raw.end();
+  }
+});
 
 // ---- GET /healthz — Temporal + Supabase connectivity (no auth, no data) ----
 app.get('/healthz', async (_req, reply) => {

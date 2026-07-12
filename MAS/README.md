@@ -298,6 +298,9 @@ npm run worker
 npm run gateway
 ```
 
+Then open the **console** at <http://127.0.0.1:8787/console>, paste a tenant key
+from `seed-keys.txt`, and drive the platform from a UI (see below).
+
 Manual smoke test (`agent_name` is optional; it defaults to `supplier-assistant`):
 
 ```powershell
@@ -311,14 +314,40 @@ curl.exe -s -X POST http://127.0.0.1:8787/runs `
 #            -d '{"tool_use_id": "<from pending_approvals>"}'
 ```
 
+## Console (local UI)
+
+A single-page console served by the gateway at **`GET /console`** — build an
+agent, run it, and watch it work, without touching curl.
+
+- **Connect** — paste a tenant API key (from `seed-keys.txt`); it's kept in
+  `localStorage` and sent as `Bearer` on every call, exactly like a real client.
+  Switching keys switches tenants.
+- **Build** — define a **tenant-private** agent: name, model, system prompt, and
+  a checklist of exactly which tools it may use (host + platform, each showing
+  risk / budget group / taints), plus an optional web budget. Saving inserts a
+  new immutable version.
+- **Run** — pick an agent (yours or a global one like `supplier-assistant`),
+  give it a task, and watch the **live trace** stream in: the agent's text, each
+  tool call + result, a **TAINTED** badge when it ingests web content, and — the
+  headline — the **approval gate** that halts the run and shows the exact
+  proposed call for you to **approve or reject**.
+- **History** — every run this tenant has started; open one to replay its trace.
+
+Backed by additive, tenant-scoped endpoints (`/me`, `/tools`, `/agents`,
+`/runs`, and an SSE `/runs/:id/stream`); the run/approval path and the workflow
+are unchanged. The console consumes the SSE stream with `fetch()` (not
+`EventSource`) so it can send the `Bearer` header; the gateway tails the run by
+polling Supabase and closes the stream at a terminal state.
+
 ## Tests
 
 Two suites, plus the typecheck:
 
 ```powershell
-npm run typecheck   # npx tsc --noEmit
-npm run test:tools  # executor-level tool tests — needs Supabase + Node only
-npm run e2e         # full platform end-to-end — needs infra + worker + gateway
+npm run typecheck     # npx tsc --noEmit
+npm run test:tools    # executor-level tool tests — needs Supabase + Node only
+npm run test:console  # console JSON API (/me, /tools, /agents, /runs) — needs the gateway
+npm run e2e           # full platform end-to-end — needs infra + worker + gateway
 ```
 
 ### `npm run test:tools` — executor-level tool tests
@@ -362,7 +391,7 @@ now-latest **v2** and the version-pinning test inserts **v3** — and adds phase
 
 ```
 src/
-  gateway/server.ts      Fastify: auth → tenantId → agent resolution → routes
+  gateway/server.ts      Fastify: auth → tenantId → routes (runs/approvals + console API + SSE)
   workflows/agentRun.ts  deterministic durable loop; control state only
   workflows/signals.ts   approvalDecision signal (targets a tool_use_id), getState query
   activities.ts          ALL side effects: agent version, model, tools, persistence, tracing
@@ -382,7 +411,9 @@ scripts/
   seed-agents.ts         seed the global 'supplier-assistant' agent (v1 host, v2 +platform+budget)
   e2e-spine.ts           the platform exit test (phases 0-2)
   test-tools.ts          executor-level tool tests (runToolCall, no Temporal)
+  test-console-api.ts    console JSON API tests (/me, /tools, /agents, /runs)
   infra-up/down.ps1, start-temporal.ps1
+public/console.html      the single-page console served at GET /console
 supabase/migrations/     phase-0 (tenants/runs/events) + phase-1 (agents, agent_versions, messages,
                          tool_calls, approvals, audit_log) + phase-2 (agent_versions.tool_budgets, runs.tainted)
 ```
