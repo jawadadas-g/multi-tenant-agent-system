@@ -99,12 +99,29 @@ export function logGeneration(args: {
   return bestEffort('logGeneration', (lf) => {
     const u = args.usage;
     const trace = lf.trace({ id: args.workflowId }); // reference existing trace by id
+    // Log only the LAST message as the generation input, not the full history.
+    // Logging the whole conversation each turn is quadratic (turn N re-uploads
+    // all N-1 prior turns), so a long run's traces balloon. The last message is
+    // what changed this turn; history_length / total_history_chars metadata keep
+    // the growth observable. This is TRACING only — the MODEL still receives the
+    // full history (see callClaude/callModel); nothing about the call changes.
+    const history = args.inputMessages;
+    const lastMessage = history.length > 0 ? [history[history.length - 1]] : [];
+    const totalHistoryChars = history.reduce(
+      (sum, m) => sum + (typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content).length),
+      0,
+    );
     const generation = trace.generation({
       name: `claude-call-${args.iteration}`,
       model: args.model,
       modelParameters: { max_tokens: CONFIG.maxTokens },
-      input: args.inputMessages,
-      metadata: { tenantId: args.tenantId, iteration: args.iteration },
+      input: lastMessage,
+      metadata: {
+        tenantId: args.tenantId,
+        iteration: args.iteration,
+        history_length: history.length,
+        total_history_chars: totalHistoryChars,
+      },
     });
     generation.end({
       output: args.outputContent,

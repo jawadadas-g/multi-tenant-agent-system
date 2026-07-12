@@ -20,13 +20,25 @@ import type { ToolContract } from './types';
 import { listProductsContract } from './list_products';
 import { getCampaignStatsContract } from './get_campaign_stats';
 import { launchCampaignContract } from './launch_campaign';
+import { getCurrentDatetimeContract } from './get_current_datetime';
+import { calculatorContract } from './calculator';
+import { webSearchContract } from './web_search';
+import { fetchUrlContract } from './fetch_url';
 
 export type { ToolContract, ToolRisk, ToolCategory } from './types';
 
+// Ordering: HOST tools first (tenant systems), then PLATFORM tools (capabilities
+// the platform provides to every agent). The catalog is pure data — the workflow
+// imports it to consult the risk tier, and both consumers (loop schema builder,
+// executor) filter it to a version's enabled_tools.
 export const TOOL_CONTRACTS: ToolContract[] = [
   listProductsContract,
   getCampaignStatsContract,
   launchCampaignContract,
+  getCurrentDatetimeContract,
+  calculatorContract,
+  webSearchContract,
+  fetchUrlContract,
 ];
 
 export function getContract(name: string): ToolContract | undefined {

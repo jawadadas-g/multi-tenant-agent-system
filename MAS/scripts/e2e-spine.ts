@@ -1,7 +1,22 @@
 /**
- * PHASE-1 EXIT TEST — exercises the whole platform end-to-end against running
- * infra + worker + gateway. Extends the phase-0 spine test (every phase-0
- * assertion is kept) with the phase-1 data layer:
+ * PLATFORM EXIT TEST (phases 0-2) — exercises the whole platform end-to-end
+ * against running infra + worker + gateway. Every phase-0/phase-1 assertion is
+ * kept; phase 2 adds platform tools, taint tracking, budgets, and the carry-over
+ * fixes. supplier-assistant now has v2 (latest — it adds the platform tools +
+ * web budget), so a fresh run pins v2 and the version-pinning test inserts v3.
+ *
+ *   Phase 2 (added):
+ *     11. platform tools: get_current_datetime + calculator complete real runs
+ *         (web_search SKIPs cleanly without BRAVE_API_KEY).
+ *     12. taint: a run that fetches external content is flagged tainted; the
+ *         pending approval + GET /runs/:id both surface it; rejecting completes.
+ *     13. version pinning now inserts v3 (v2 comes from the seed).
+ *     15. events pagination (events_after / events_limit / events_next_after).
+ *   (fetch_url SSRF, calculator sandboxing, and budgets are covered
+ *    infra-lightly by `npm run test:tools`.)
+ *
+ * Extends the phase-0 spine test (every phase-0 assertion is kept) with the
+ * phase-1 data layer:
  *
  *   Phase 0 (retained):
  *     1. acme-energy full loop: create -> awaiting_approval -> events ordered
@@ -49,9 +64,14 @@ const AGENT_NAME = 'supplier-assistant';
 
 // ---- tiny assertion harness ----
 const results: Array<{ name: string; pass: boolean; detail: string }> = [];
+let skips = 0;
 function check(name: string, pass: boolean, detail = ''): void {
   results.push({ name, pass, detail });
   console.log(`${pass ? '  PASS' : '! FAIL'}  ${name}${detail ? `  — ${detail}` : ''}`);
+}
+function skip(name: string, why: string): void {
+  skips++;
+  console.log(`  SKIP  ${name}  — ${why}`);
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -98,8 +118,10 @@ interface RunView {
   status: string;
   final_answer: string | null;
   agent_version_id: string | null;
-  pending_approvals: Array<{ tool_use_id: string; tool_name: string; proposal: any }>;
+  tainted?: boolean;
+  pending_approvals: Array<{ tool_use_id: string; tool_name: string; proposal: any; tainted?: boolean }>;
   events: Array<{ seq: number; type: string; content: any }>;
+  events_next_after?: number;
 }
 
 async function pollRun(key: string, runId: string, isDone: (r: RunView) => boolean): Promise<RunView> {
@@ -114,6 +136,26 @@ async function pollRun(key: string, runId: string, isDone: (r: RunView) => boole
     }
     await sleep(POLL_INTERVAL_MS);
   }
+}
+
+/** Drive a run to a terminal state, REJECTING any gated proposal along the way.
+ *  Used by the ad-hoc platform-tool runs (which shouldn't gate, but must not
+ *  hang if the model proposes something) and returns the final view. */
+async function driveRejectingGates(key: string, runId: string, reason: string): Promise<RunView> {
+  for (;;) {
+    const view = await pollRun(key, runId, (r) => r.status === 'awaiting_approval' || TERMINAL.includes(r.status));
+    if (TERMINAL.includes(view.status)) return view;
+    for (const p of view.pending_approvals) {
+      await api(key, 'POST', `/runs/${runId}/reject`, { tool_use_id: p.tool_use_id, reason });
+    }
+  }
+}
+
+/** All tool_calls rows for a run (direct DB read, tenant-scoped by run). */
+async function toolCallsFor(runId: string): Promise<Array<{ tool_name: string; outcome: string; approved: boolean | null }>> {
+  const { data, error } = await db.from('tool_calls').select('tool_name, outcome, approved').eq('run_id', runId);
+  if (error) throw new Error(error.message);
+  return (data ?? []) as Array<{ tool_name: string; outcome: string; approved: boolean | null }>;
 }
 
 const db = getServiceClient();
@@ -145,9 +187,9 @@ async function main(): Promise<void> {
   check('POST /runs (acme) -> 201 with run_id + workflow_id',
     created.status === 201 && typeof created.json?.run_id === 'string' && typeof created.json?.workflow_id === 'string',
     `status=${created.status}`);
-  check('POST /runs response echoes agent_version (id + version 1 + model)',
+  check('POST /runs response echoes agent_version (id + version 2 + model)',
     typeof created.json?.agent_version?.id === 'string' &&
-      created.json?.agent_version?.version === 1 &&
+      created.json?.agent_version?.version === 2 &&
       typeof created.json?.agent_version?.model === 'string',
     JSON.stringify(created.json?.agent_version));
   const acmeRunId: string = created.json.run_id;
@@ -254,7 +296,10 @@ async function main(): Promise<void> {
   }
 
   // ---- 5. agents as data: pinning + unknown-agent guard ----
-  console.log('\n-- 5. agents as data: version pinning + unknown-agent guard --');
+  // supplier-assistant now has v1 (host tools) AND v2 (v2 = latest, adds the
+  // platform tools + web budget). A fresh run pins the LATEST, so the acme run
+  // above is pinned to v2.
+  console.log('\n-- 5. agents as data: version pinning (latest=v2) + unknown-agent guard --');
   const { data: agentRow, error: agErr } = await db
     .from('agents')
     .select('id')
@@ -263,21 +308,34 @@ async function main(): Promise<void> {
     .single();
   if (agErr) throw new Error(`agent lookup failed: ${agErr.message}`);
   const agentId: string = (agentRow as any).id;
-  const { data: v1Row, error: v1Err } = await db
+  const { data: versionRows, error: vErr } = await db
     .from('agent_versions')
-    .select('id, version, system_prompt')
+    .select('id, version, system_prompt, enabled_tools, tool_budgets')
     .eq('agent_id', agentId)
-    .eq('version', 1)
-    .single();
-  if (v1Err) throw new Error(`v1 lookup failed: ${v1Err.message}`);
-  const v1Id: string = (v1Row as any).id;
+    .order('version', { ascending: true });
+  if (vErr) throw new Error(`versions lookup failed: ${vErr.message}`);
+  const byVersion = new Map<number, any>((versionRows ?? []).map((v: any) => [v.version, v]));
+  const v1Id: string = byVersion.get(1)?.id;
+  const v2Row = byVersion.get(2);
+  const v2Id: string = v2Row?.id;
+  check('supplier-assistant has both v1 and v2 seeded', !!v1Id && !!v2Id, `v1=${v1Id} v2=${v2Id}`);
+  check('v2 enables the platform tools and carries the web budget',
+    Array.isArray(v2Row?.enabled_tools) &&
+      ['get_current_datetime', 'calculator', 'web_search', 'fetch_url'].every((t) => v2Row.enabled_tools.includes(t)) &&
+      v2Row?.tool_budgets?.web === 6,
+    `tools=${JSON.stringify(v2Row?.enabled_tools)} budgets=${JSON.stringify(v2Row?.tool_budgets)}`);
 
   const { data: acmeRunRow } = await db.from('runs').select('agent_version_id').eq('id', acmeRunId).single();
   check('acme run row has agent_version_id set (pinned by the workflow)',
     typeof (acmeRunRow as any)?.agent_version_id === 'string' && (acmeRunRow as any).agent_version_id.length > 0);
-  check('acme run pinned to version 1 (matches the echoed agent_version.id)',
-    (acmeRunRow as any)?.agent_version_id === v1Id && echoedVersionId === v1Id,
-    `pinned=${(acmeRunRow as any)?.agent_version_id} v1=${v1Id} echoed=${echoedVersionId}`);
+  // The acme run pins whatever was LATEST when it started (v2 on a fresh seed).
+  // Computed dynamically so the suite is re-runnable, and asserting the phase-2
+  // race-fix invariant: the PINNED version equals the ECHOED one (they can no
+  // longer diverge). On a fresh seed latestAtStart is v2.
+  const latestAtStart = (versionRows ?? []).reduce((a: any, b: any) => (b.version > a.version ? b : a));
+  check('acme run pinned to the latest-at-start version, and pinned === echoed (race fix)',
+    (acmeRunRow as any)?.agent_version_id === echoedVersionId && echoedVersionId === latestAtStart.id,
+    `pinned=${(acmeRunRow as any)?.agent_version_id} echoed=${echoedVersionId} latest=v${latestAtStart.version}`);
 
   const unknownAgent = await api(acmeKey, 'POST', '/runs', { task: TASK, agent_name: 'no-such-agent' });
   check('POST /runs with an unknown agent_name -> 400 unknown_agent',
@@ -379,50 +437,120 @@ async function main(): Promise<void> {
   const probe5 = await api(gulfKey, 'GET', `/runs/${acmeRunId}`);
   check("gulf key still cannot read acme's run (and thus its messages/approvals) -> 404", probe5.status === 404);
 
-  // ---- 11. second agent version: new run pins v2, old run keeps v1 ----
-  console.log('\n-- 11. second agent version pins new runs (old run keeps v1) --');
-  const v1Prompt: string = (v1Row as any).system_prompt;
-  const { error: v2InsErr } = await db.from('agent_versions').insert({
-    agent_id: agentId,
-    version: 2,
-    model: CONFIG.model,
-    system_prompt: `${v1Prompt}\n\n[variant v2 — behaviourally identical; exists to prove per-run version pinning.]`,
-    enabled_tools: ['list_products', 'get_campaign_stats', 'launch_campaign'],
-    max_iterations: 10,
-  });
-  if (v2InsErr) throw new Error(`insert v2 failed: ${v2InsErr.message}`);
-  const { data: v2Row } = await db
-    .from('agent_versions')
-    .select('id')
-    .eq('agent_id', agentId)
-    .eq('version', 2)
-    .single();
-  const v2Id: string = (v2Row as any).id;
+  // ---- 11. platform tools: get_current_datetime + calculator (+ web_search) ----
+  // Ad-hoc tasks handled by supplier-assistant v2 (which enables the platform
+  // tools). Each run should complete WITHOUT gating; driveRejectingGates guards
+  // against an unexpected proposal so a stray gate can't hang the suite.
+  console.log('\n-- 11. platform tools (datetime, calculator, web_search) --');
+  const currentYear = String(new Date().getFullYear());
 
-  const v2Created = await api(acmeKey, 'POST', '/runs', { task: TASK, agent_name: AGENT_NAME });
-  check('POST /runs after inserting v2 -> 201 echoing agent_version 2',
-    v2Created.status === 201 && v2Created.json?.agent_version?.version === 2 && v2Created.json?.agent_version?.id === v2Id,
-    JSON.stringify(v2Created.json?.agent_version));
-  const v2RunId: string = v2Created.json.run_id;
+  const dt = await api(acmeKey, 'POST', '/runs', { task: "What is today's date in Riyadh? Answer with just the date." });
+  check('POST datetime run -> 201', dt.status === 201, `status=${dt.status}`);
+  const dtView = await driveRejectingGates(acmeKey, dt.json.run_id, 'e2e: a date question needs no launch');
+  check('datetime run completed', dtView.status === 'completed', `status=${dtView.status}`);
+  check('datetime run called get_current_datetime (outcome ok)',
+    (await toolCallsFor(dt.json.run_id)).some((c) => c.tool_name === 'get_current_datetime' && c.outcome === 'ok'));
+  check('datetime final answer contains the current year',
+    typeof dtView.final_answer === 'string' && dtView.final_answer.includes(currentYear),
+    `year=${currentYear} answer=${(dtView.final_answer ?? '').slice(0, 80)}`);
 
-  // pin is written early (persistRunStart) — poll GET until it appears.
-  const pinned = await pollRun(acmeKey, v2RunId, (r) => r.agent_version_id !== null || TERMINAL.includes(r.status));
-  check('new run pins to version 2', pinned.agent_version_id === v2Id, `pinned=${pinned.agent_version_id} v2=${v2Id}`);
+  const calc = await api(acmeKey, 'POST', '/runs', { task: 'What is 12.5% of 8,440 SAR? Use the calculator.' });
+  check('POST calculator run -> 201', calc.status === 201, `status=${calc.status}`);
+  const calcView = await driveRejectingGates(acmeKey, calc.json.run_id, 'e2e: a calculation needs no launch');
+  check('calculator run completed', calcView.status === 'completed', `status=${calcView.status}`);
+  check('calculator run called calculator (outcome ok)',
+    (await toolCallsFor(calc.json.run_id)).some((c) => c.tool_name === 'calculator' && c.outcome === 'ok'));
+  check('calculator final answer contains 1055 (comma-insensitive)',
+    typeof calcView.final_answer === 'string' && calcView.final_answer.replace(/,/g, '').includes('1055'),
+    `answer=${(calcView.final_answer ?? '').slice(0, 90)}`);
 
-  const { data: acmeRunRowAgain } = await db.from('runs').select('agent_version_id').eq('id', acmeRunId).single();
-  check('earlier acme run STILL references version 1 (in-flight pinning is immutable)',
-    (acmeRunRowAgain as any)?.agent_version_id === v1Id,
-    `still=${(acmeRunRowAgain as any)?.agent_version_id} v1=${v1Id}`);
-
-  // tidy up the v2 run so it doesn't dangle: reject the gated proposal if any.
-  const v2Gate = await pollRun(acmeKey, v2RunId, (r) => r.status === 'awaiting_approval' || TERMINAL.includes(r.status));
-  if (v2Gate.status === 'awaiting_approval') {
-    await api(acmeKey, 'POST', `/runs/${v2RunId}/reject`, { reason: 'e2e cleanup — pinning already verified' });
-    await pollRun(acmeKey, v2RunId, (r) => TERMINAL.includes(r.status));
+  // web_search needs a live API key; SKIP cleanly (with a warning) without one.
+  if (!CONFIG.braveApiKey) {
+    skip('web_search run calls web_search (outcome ok)', 'BRAVE_API_KEY not set');
+    skip('web_search run produces a final answer', 'BRAVE_API_KEY not set');
+  } else {
+    const ws = await api(acmeKey, 'POST', '/runs', {
+      task: 'Search the web for the current typical retail price of a home EV charger, and briefly summarise citing one source URL.',
+    });
+    const wsView = await driveRejectingGates(acmeKey, ws.json.run_id, 'e2e: a search needs no launch');
+    check('web_search run calls web_search (outcome ok)',
+      (await toolCallsFor(ws.json.run_id)).some((c) => c.tool_name === 'web_search' && c.outcome === 'ok'));
+    check('web_search run produces a final answer',
+      typeof wsView.final_answer === 'string' && wsView.final_answer.trim().length > 0, `status=${wsView.status}`);
   }
 
-  // ---- 12. truncation: events copy clipped at 4000, messages row verbatim ----
-  console.log('\n-- 12. truncation sanity (events clipped, messages verbatim) --');
+  // ---- 12. taint tracking: fetched web content flags the run + each approval ----
+  console.log('\n-- 12. taint tracking (untrusted web content -> tainted run + approval) --');
+  const taintTask =
+    'First use fetch_url to fetch https://example.com and note what the page says. THEN analyse my product performance, identify the slow movers, and launch a single promotional campaign for them with an appropriate discount.';
+  const taintCreated = await api(acmeKey, 'POST', '/runs', { task: taintTask });
+  check('POST taint run -> 201', taintCreated.status === 201, `status=${taintCreated.status}`);
+  const taintRunId: string = taintCreated.json.run_id;
+  const taintGate = await pollRun(acmeKey, taintRunId, (r) => r.status === 'awaiting_approval' || TERMINAL.includes(r.status));
+
+  check('taint run fetched https://example.com via fetch_url (outcome ok)',
+    (await toolCallsFor(taintRunId)).some((c) => c.tool_name === 'fetch_url' && c.outcome === 'ok'));
+  const { data: taintRunRow } = await db.from('runs').select('tainted').eq('id', taintRunId).single();
+  check('runs.tainted is true after ingesting external content', (taintRunRow as any)?.tainted === true);
+  check('taint run reached awaiting_approval (launch_campaign proposed)',
+    taintGate.status === 'awaiting_approval', `status=${taintGate.status}`);
+  check('GET /runs/:id reports tainted:true at the top level', taintGate.tainted === true);
+  check('every pending approval carries tainted:true (the approver is warned)',
+    taintGate.pending_approvals.length > 0 && taintGate.pending_approvals.every((p) => p.tainted === true),
+    JSON.stringify(taintGate.pending_approvals)?.slice(0, 160));
+
+  for (const p of taintGate.pending_approvals) {
+    await api(acmeKey, 'POST', `/runs/${taintRunId}/reject`, { tool_use_id: p.tool_use_id, reason: 'e2e: verifying taint + graceful rejection' });
+  }
+  const taintDone = await pollRun(acmeKey, taintRunId, (r) => TERMINAL.includes(r.status));
+  check('taint run completes gracefully after the launch is rejected', taintDone.status === 'completed', `status=${taintDone.status}`);
+
+  // ---- 13. a NEW agent version pins new runs; the earlier acme run keeps its own ----
+  // Inserts the next version after the current max (v3 on a fresh seed) so the
+  // suite is re-runnable (versions are immutable — hardcoding v3 would collide on
+  // a second run). Proves: a new higher version pins NEW runs, while the earlier
+  // acme run STILL references the version it started with.
+  console.log('\n-- 13. a new agent version pins new runs (earlier run keeps its own) --');
+  const { data: curVersions } = await db
+    .from('agent_versions')
+    .select('id, version, system_prompt, enabled_tools, tool_budgets')
+    .eq('agent_id', agentId)
+    .order('version', { ascending: false });
+  const topVersion = (curVersions as any[])[0];
+  const nextVersion: number = topVersion.version + 1;
+  const { error: vNextErr } = await db.from('agent_versions').insert({
+    agent_id: agentId,
+    version: nextVersion,
+    model: CONFIG.model,
+    system_prompt: `${topVersion.system_prompt}\n\n[variant v${nextVersion} — behaviourally identical; exists to prove per-run version pinning.]`,
+    enabled_tools: topVersion.enabled_tools,
+    max_iterations: 10,
+    tool_budgets: topVersion.tool_budgets,
+  });
+  if (vNextErr) throw new Error(`insert v${nextVersion} failed: ${vNextErr.message}`);
+  const { data: nextRow } = await db.from('agent_versions').select('id').eq('agent_id', agentId).eq('version', nextVersion).single();
+  const nextId: string = (nextRow as any).id;
+
+  const vNextCreated = await api(acmeKey, 'POST', '/runs', { task: TASK, agent_name: AGENT_NAME });
+  check(`POST /runs after inserting v${nextVersion} -> 201 echoing that version`,
+    vNextCreated.status === 201 && vNextCreated.json?.agent_version?.version === nextVersion && vNextCreated.json?.agent_version?.id === nextId,
+    JSON.stringify(vNextCreated.json?.agent_version));
+  const nextRunId: string = vNextCreated.json.run_id;
+
+  // pin is written early (persistRunStart) — poll GET until it appears.
+  const pinned = await pollRun(acmeKey, nextRunId, (r) => r.agent_version_id !== null || TERMINAL.includes(r.status));
+  check(`new run pins to version ${nextVersion}`, pinned.agent_version_id === nextId, `pinned=${pinned.agent_version_id} vNext=${nextId}`);
+
+  const { data: acmeRunRowAgain } = await db.from('runs').select('agent_version_id').eq('id', acmeRunId).single();
+  check('earlier acme run STILL references the version it started with (in-flight pinning is immutable)',
+    (acmeRunRowAgain as any)?.agent_version_id === echoedVersionId,
+    `still=${(acmeRunRowAgain as any)?.agent_version_id} started=${echoedVersionId}`);
+
+  // tidy up the new run so it doesn't dangle: reject any gated proposal.
+  await driveRejectingGates(acmeKey, nextRunId, 'e2e cleanup — pinning already verified');
+
+  // ---- 14. truncation: events copy clipped at 4000, messages row verbatim ----
+  console.log('\n-- 14. truncation sanity (events clipped, messages verbatim) --');
   // The oversized diesel datasheet makes the list_products output exceed the
   // 4000-char events cap but stay under the 20000 model cap.
   const lpUseEvent = done.events.find((e) => e.type === 'agent.tool_use' && e.content?.tool_name === 'list_products');
@@ -441,10 +569,26 @@ async function main(): Promise<void> {
     !msgContent.includes('...[truncated,') && msgContent.length > 4200,
     `len=${msgContent.length}`);
 
+  // ---- 15. events pagination on GET /runs/:id (events_after / events_limit) ----
+  console.log('\n-- 15. events pagination (events_after / events_limit) --');
+  const page1 = await api(acmeKey, 'GET', `/runs/${acmeRunId}?events_limit=3`);
+  check('events_limit=3 caps the page to 3 events',
+    Array.isArray(page1.json?.events) && page1.json.events.length === 3, `len=${page1.json?.events?.length}`);
+  check('events_next_after is present when more events remain',
+    typeof page1.json?.events_next_after === 'number', `next=${page1.json?.events_next_after}`);
+  const afterSeq: number = page1.json.events_next_after;
+  const page2 = await api(acmeKey, 'GET', `/runs/${acmeRunId}?events_after=${afterSeq}&events_limit=500`);
+  check('events_after returns only strictly-later events',
+    Array.isArray(page2.json?.events) && page2.json.events.length > 0 && page2.json.events.every((e: any) => e.seq > afterSeq),
+    `first_seq=${page2.json?.events?.[0]?.seq} after=${afterSeq}`);
+  check('default GET (no params) returns the whole short run, uncapped-in-practice (<=200)',
+    Array.isArray(done.events) && done.events.length > 3 && done.events.length <= 200 && done.events_next_after === undefined,
+    `count=${done.events.length}`);
+
   // ---- summary ----
   const failed = results.filter((r) => !r.pass);
   console.log('\n============================================================');
-  console.log(`  E2E SUMMARY: ${results.length - failed.length}/${results.length} assertions passed`);
+  console.log(`  E2E SUMMARY: ${results.length - failed.length}/${results.length} assertions passed, ${skips} skipped`);
   for (const f of failed) console.log(`  FAILED: ${f.name}${f.detail ? ` — ${f.detail}` : ''}`);
   console.log('============================================================\n');
   process.exit(failed.length > 0 ? 1 : 0);

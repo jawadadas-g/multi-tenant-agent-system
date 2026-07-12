@@ -111,7 +111,7 @@ const tool = proxyActivities<Pick<typeof activities, 'executeTool'>>({
 });
 
 export async function agentRun(input: AgentRunInput): Promise<string> {
-  const { runId, tenantId, tenantSlug, task, agentName } = input;
+  const { runId, tenantId, tenantSlug, task, agentName, agentVersionId: pinnedVersionId } = input;
   const workflowId = workflowInfo().workflowId;
 
   // ---- Workflow state (control ONLY — no conversation history) ----
@@ -170,8 +170,11 @@ export async function agentRun(input: AgentRunInput): Promise<string> {
     db.persistEvent({ runId, tenantId, seq: nextSeq(), type: 'status', content: { status: dbStatus, ...(extra ?? {}) } });
 
   try {
-    // Resolve + PIN the agent version FIRST; everything downstream uses it.
-    const version = await db.loadAgentVersion({ tenantId, agentName });
+    // Resolve + PIN the agent version FIRST; everything downstream uses it. The
+    // gateway already resolved & echoed a version id, so pin THAT exact one
+    // (loadAgentVersion falls back to name-resolution only if it is absent) —
+    // the echoed response and the pinned run row can no longer diverge.
+    const version = await db.loadAgentVersion({ tenantId, agentName, agentVersionId: pinnedVersionId });
     agentVersionId = version.agentVersionId;
     maxIterations = version.maxIterations;
     gatedTools = new Set(version.gatedTools);

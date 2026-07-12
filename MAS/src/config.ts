@@ -37,6 +37,14 @@ export const CONFIG = {
   // Agent used when POST /runs omits agent_name. Must resolve against the DB
   // (seeded by scripts/seed-agents.ts as a platform-global agent).
   defaultAgentName: process.env.DEFAULT_AGENT_NAME ?? 'supplier-assistant',
+  // ---- Platform tools (phase 2) ----
+  // Default IANA timezone for the get_current_datetime platform tool when the
+  // caller does not specify one. Env-overridable.
+  defaultTimezone: process.env.DEFAULT_TIMEZONE ?? 'Asia/Riyadh',
+  // Brave Search API key for the web_search platform tool. OPTIONAL: the
+  // platform runs fine without it — web_search then returns a structured
+  // "search unavailable" result instead of crashing.
+  braveApiKey: process.env.BRAVE_API_KEY ?? '',
 } as const;
 
 export const TASK_QUEUE = CONFIG.taskQueue;

@@ -32,6 +32,9 @@ export interface RunRow {
   task: string;
   status: RunStatus;
   final_answer: string | null;
+  /** Phase 2: true once the run has executed a tool whose contract taints
+   *  (fetched web content / search results). Surfaced to a human approver. */
+  tainted: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -65,6 +68,10 @@ export interface AgentVersionRow {
   system_prompt: string;
   enabled_tools: string[];
   max_iterations: number;
+  /** Phase 2: per-run tool caps. A cap per budgetGroup (e.g. { "web": 6 }) plus
+   *  an optional { "default_per_tool": n } for ungrouped tools. Null = no caps.
+   *  Enforced in the executor. */
+  tool_budgets: Record<string, number> | null;
 }
 
 export interface PendingApprovalRow {
@@ -202,7 +209,7 @@ export async function getAgentVersionById(
 
   const { data, error } = await db()
     .from('agent_versions')
-    .select('id, agent_id, version, model, system_prompt, enabled_tools, max_iterations, agents(tenant_id)')
+    .select('id, agent_id, version, model, system_prompt, enabled_tools, max_iterations, tool_budgets, agents(tenant_id)')
     .eq('id', agentVersionId)
     .maybeSingle();
   if (error) fail('getAgentVersionById', error.message);
@@ -220,6 +227,7 @@ export async function getAgentVersionById(
     system_prompt: (data as AgentVersionRow).system_prompt,
     enabled_tools: (data as AgentVersionRow).enabled_tools ?? [],
     max_iterations: (data as AgentVersionRow).max_iterations,
+    tool_budgets: (data as AgentVersionRow).tool_budgets ?? null,
   };
   versionCache.set(cacheKey, row);
   return row;
@@ -305,14 +313,17 @@ export async function getRun(tenantId: string, runId: string): Promise<RunRow | 
   return (data as RunRow | null) ?? null;
 }
 
-export async function getRunWithEvents(
-  tenantId: string,
-  runId: string,
-): Promise<{ run: RunRow; events: EventRow[] } | null> {
-  const run = await getRun(tenantId, runId);
-  if (!run) return null;
-  const events = await listEvents(tenantId, runId);
-  return { run, events };
+/** Flag a run as tainted (it has ingested untrusted external content). Only ever
+ *  flips false -> true, so it is idempotent by nature: re-running is a harmless
+ *  no-op and no ordering/decrement concerns exist. Tenant-scoped like every
+ *  write here. */
+export async function markRunTainted(tenantId: string, runId: string): Promise<void> {
+  const { error } = await db()
+    .from('runs')
+    .update({ tainted: true, updated_at: new Date().toISOString() })
+    .eq('tenant_id', tenantId)
+    .eq('id', runId);
+  if (error) fail('markRunTainted', error.message);
 }
 
 // ---- events (audit stream) ----
@@ -344,15 +355,33 @@ export async function insertEvent(
   if (error) fail('insertEvent', error.message);
 }
 
-export async function listEvents(tenantId: string, runId: string): Promise<EventRow[]> {
-  const { data, error } = await db()
+/**
+ * Ordered events for a run. Paginated by seq: `after` returns only rows with
+ * seq strictly greater; `limit` caps how many are returned (default 200). To let
+ * the caller report "there is more", we fetch one extra row and expose it via
+ * the returned `hasMore` flag rather than a second round-trip.
+ */
+export async function listEvents(
+  tenantId: string,
+  runId: string,
+  opts: { after?: number; limit?: number } = {},
+): Promise<{ events: EventRow[]; hasMore: boolean }> {
+  const limit = opts.limit ?? 200;
+  let query = db()
     .from('events')
     .select('*')
     .eq('tenant_id', tenantId)
     .eq('run_id', runId)
     .order('seq', { ascending: true });
+  if (opts.after !== undefined) query = query.gt('seq', opts.after);
+  // over-fetch by one to detect whether further rows remain.
+  query = query.limit(limit + 1);
+
+  const { data, error } = await query;
   if (error) fail('listEvents', error.message);
-  return (data as EventRow[]) ?? [];
+  const rows = (data as EventRow[]) ?? [];
+  const hasMore = rows.length > limit;
+  return { events: hasMore ? rows.slice(0, limit) : rows, hasMore };
 }
 
 // ---- messages (canonical Anthropic-format conversation) ----
@@ -407,7 +436,7 @@ export async function insertToolCall(
     risk: string | null;
     input: unknown;
     outputPreview: string;
-    outcome: 'ok' | 'error' | 'denied_not_enabled';
+    outcome: 'ok' | 'error' | 'denied_not_enabled' | 'denied_budget';
     approved: boolean | null;
     idempotencyKey: string;
     startedAt: string;
@@ -434,6 +463,40 @@ export async function insertToolCall(
       { onConflict: 'run_id,tool_use_id', ignoreDuplicates: true },
     );
   if (error) fail('insertToolCall', error.message);
+}
+
+/**
+ * Count this run's tool calls that CONSUMED budget, grouped by tool_name. Only
+ * 'ok' rows count — 'denied_budget' / 'denied_not_enabled' / 'error' rows are a
+ * proposal that did NOT run, so they never consume budget (the WHERE clause
+ * bakes that exclusion in). `excludeToolUseId` drops the current call's own row
+ * so a retry after a crash (which may already have written this call's 'ok' row)
+ * does not double-count itself and wrongly flip an executed call to denied.
+ *
+ * The DB is the counter: because tool_calls writes are idempotent on
+ * (run_id, tool_use_id) and this reads inside the executeTool activity, the
+ * count is stable across activity retries — no workflow state needed.
+ */
+export async function countToolCalls(
+  tenantId: string,
+  runId: string,
+  excludeToolUseId?: string,
+): Promise<Map<string, number>> {
+  let query = db()
+    .from('tool_calls')
+    .select('tool_name, tool_use_id, outcome')
+    .eq('tenant_id', tenantId)
+    .eq('run_id', runId)
+    .eq('outcome', 'ok');
+  if (excludeToolUseId) query = query.neq('tool_use_id', excludeToolUseId);
+
+  const { data, error } = await query;
+  if (error) fail('countToolCalls', error.message);
+  const counts = new Map<string, number>();
+  for (const row of (data as Array<{ tool_name: string }>) ?? []) {
+    counts.set(row.tool_name, (counts.get(row.tool_name) ?? 0) + 1);
+  }
+  return counts;
 }
 
 // ---- approvals (targeted human decisions) ----

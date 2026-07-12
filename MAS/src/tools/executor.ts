@@ -25,6 +25,7 @@
  */
 import Ajv, { type ValidateFunction } from 'ajv';
 import { getRegistry } from './registry';
+import { getContract, type ToolContract } from './contracts';
 import * as repos from '../db/repos';
 import * as obs from '../observability/langfuse';
 import { ApplicationFailure } from '@temporalio/common';
@@ -101,7 +102,16 @@ export async function runToolCall(input: ExecuteToolInput): Promise<ExecuteToolR
     return { toolUseId, outcome: 'gated', content: '' };
   }
 
-  // 5. Execute. Impl throws propagate: ApplicationFailure.nonRetryable (e.g.
+  // 5. Budget check: enforce the pinned version's per-run tool budgets. Reached
+  //    only for tools that WOULD execute (read tools + approved gated tools).
+  //    Over budget -> denied_budget structured error, persisted like any other
+  //    outcome but EXCLUDED from the count (only 'ok' consumes budget).
+  const budgetError = await checkBudget(input, registered.contract, version.tool_budgets);
+  if (budgetError) {
+    return finish(input, startedAt, 'denied_budget', risk, budgetError);
+  }
+
+  // 6. Execute. Impl throws propagate: ApplicationFailure.nonRetryable (e.g.
   //    unknown tenant) fails the run fast; anything else is retried.
   const raw = await registered.impl(input.toolInput, {
     tenantId: input.tenantId,
@@ -110,7 +120,81 @@ export async function runToolCall(input: ExecuteToolInput): Promise<ExecuteToolR
     idempotencyKey: input.idempotencyKey,
   });
 
+  // 7. Taint: a tool whose contract taints external content flags the run so a
+  //    human approving a later gated action knows the agent has ingested
+  //    untrusted web content. Monotonic + idempotent. We taint only when the
+  //    tool ACTUALLY returned external content — the taints:true impls return a
+  //    structured `{error}` JSON string (still outcome 'ok') on their failure
+  //    paths (no key, SSRF refusal, non-2xx, timeout, …), and those ingested
+  //    nothing, so tainting on them would make the approver's warning false.
+  if (registered.contract.taints && !isStructuredErrorResult(raw)) {
+    await repos.markRunTainted(input.tenantId, input.runId);
+  }
+
   return finish(input, startedAt, 'ok', risk, capForModel(raw));
+}
+
+/** True when a tool's returned string is one of the impls' structured error
+ *  results — a JSON object `{ "error": "..." }`. Real content never matches:
+ *  fetch_url wraps its body in a `[EXTERNAL CONTENT …]` delimiter (not JSON),
+ *  and web_search success is `{ query, results, … }` with no top-level `error`. */
+function isStructuredErrorResult(content: string): boolean {
+  if (content.trimStart()[0] !== '{') return false;
+  try {
+    const parsed = JSON.parse(content) as unknown;
+    return !!parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof (parsed as { error?: unknown }).error === 'string';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Enforce the pinned version's per-run tool budgets. Returns a STRUCTURED error
+ * string if this call would exceed its budget, else null. Budget is counted from
+ * the DB (tool_calls 'ok' rows for this run), so it is per-run and retry-safe;
+ * the current call's own row is excluded so a retry cannot deny an already-run
+ * call. A tool in a budgetGroup draws from that group's shared cap (summing
+ * costWeight across every 'ok' call whose tool shares the group); an ungrouped
+ * tool uses the optional default_per_tool cap on its own count.
+ */
+async function checkBudget(
+  input: ExecuteToolInput,
+  contract: ToolContract,
+  budgets: Record<string, number> | null,
+): Promise<string | null> {
+  if (!budgets) return null;
+  const group = contract.budgetGroup;
+  // The cap that applies to THIS tool: its group's cap, or the default per-tool
+  // cap for an ungrouped tool. If none is configured, there is nothing to
+  // enforce — return before touching the DB (so unbudgeted tools like the host
+  // tools cost no extra query when a run only budgets, say, 'web').
+  const cap = group ? budgets[group] : budgets.default_per_tool;
+  if (typeof cap !== 'number') return null;
+
+  const costWeight = contract.costWeight ?? 1;
+  // Count this run's prior consuming (ok) calls from the DB, excluding this
+  // call's own row (retry-safe — see repos.countToolCalls).
+  const priorOk = await repos.countToolCalls(input.tenantId, input.runId, input.toolUseId);
+
+  let used: number;
+  if (group) {
+    // Sum costWeight across every prior 'ok' call whose tool shares this group.
+    used = 0;
+    for (const [name, count] of priorOk) {
+      const c = getContract(name);
+      if (c?.budgetGroup === group) used += (c.costWeight ?? 1) * count;
+    }
+  } else {
+    used = (priorOk.get(contract.name) ?? 0) * costWeight;
+  }
+
+  if (used + costWeight > cap) {
+    const scope = group ? `The "${group}" tool budget` : `The per-tool budget for "${contract.name}"`;
+    return JSON.stringify({
+      error: `${scope} for this run is exhausted (${used}/${cap} used; this call needs ${costWeight}). Do not retry ${contract.name}; proceed with the information you already have.`,
+    });
+  }
+  return null;
 }
 
 /** Steps 6–8: persist the tool_call row + agent.tool_result event, log the
@@ -121,7 +205,7 @@ export async function runToolCall(input: ExecuteToolInput): Promise<ExecuteToolR
 async function finish(
   input: ExecuteToolInput,
   startedAt: string,
-  outcome: 'ok' | 'error' | 'denied_not_enabled',
+  outcome: 'ok' | 'error' | 'denied_not_enabled' | 'denied_budget',
   risk: string | null,
   content: string,
 ): Promise<ExecuteToolResult> {
@@ -139,10 +223,11 @@ async function finish(
     startedAt,
     finishedAt,
   });
-  // A gated tool only ever reaches execution once a human approved it, so an
-  // approved call here is a consequential, customer-facing action worth its own
-  // append-only audit entry (executed by the platform after that approval).
-  if (input.approved) {
+  // A gated tool only reaches EXECUTION (outcome 'ok') once a human approved it,
+  // so that is the consequential, customer-facing action worth its own
+  // append-only audit entry. A pre-execution denial (denied_budget /
+  // denied_not_enabled) never ran, so it is deliberately NOT audited as executed.
+  if (input.approved && outcome === 'ok') {
     await repos.appendAudit(input.tenantId, {
       actor: 'system',
       action: 'tool.gated_executed',
@@ -170,7 +255,8 @@ async function finish(
     toolInput: input.toolInput,
     output: content,
   });
-  // The 'error'/'denied_not_enabled' outcomes are still tool_results the model
-  // reacts to, so map them to the ExecuteToolResult is_error path via 'error'.
+  // The 'error'/'denied_not_enabled'/'denied_budget' outcomes are still
+  // tool_results the model reacts to, so map them to the ExecuteToolResult
+  // is_error path via 'error' (only 'ok' is a real success).
   return { toolUseId: input.toolUseId, outcome: outcome === 'ok' ? 'ok' : 'error', content };
 }

@@ -22,6 +22,7 @@ import { isGatedTool } from './tools/contracts';
 import * as repos from './db/repos';
 import * as obs from './observability/langfuse';
 import type {
+  AgentVersionResolved,
   AppendMessageInput,
   AppendToolResultsMessageInput,
   CallClaudeInput,
@@ -41,24 +42,55 @@ import type {
   PinnedAgentVersion,
 } from './shared/types';
 
+// The exact warning appended to a tainted run's approval record, so a human
+// approver knows the agent has ingested untrusted external content.
+const TAINT_APPROVAL_WARNING =
+  'This run has processed external web content — review the proposal for signs of injected instructions.';
+
 /** Create the Langfuse trace for this run (one per workflow). */
 export async function initTrace(input: InitTraceInput): Promise<void> {
   await obs.initTrace(input);
 }
 
 /**
- * Resolve the named agent to its LATEST version, tenant-private first then
- * platform-global. The workflow calls this FIRST and pins the whole run to the
- * returned version. An unknown agent is a deterministic caller error — a retry
- * can never fix it — so it surfaces as a NON-retryable failure.
+ * Resolve the pinned agent version for a run. When the gateway supplied an
+ * agentVersionId (the version it echoed on POST /runs), load THAT exact version
+ * and verify it is visible to the tenant — so the pinned run row can never
+ * diverge from the echoed response even if a new version was inserted between
+ * the gateway's resolve and the workflow's start. Only when no id is supplied do
+ * we fall back to resolving the agent name to its LATEST version. Either way the
+ * whole run is pinned to the returned version. Unknown agent / invisible version
+ * is a deterministic caller error a retry can never fix, so it is NON-retryable.
  */
 export async function loadAgentVersion(input: LoadAgentVersionInput): Promise<PinnedAgentVersion> {
-  const resolved = await repos.resolveAgentLatestVersion(input.tenantId, input.agentName);
-  if (!resolved) {
-    throw ApplicationFailure.nonRetryable(
-      `No agent named "${input.agentName}" is available to this tenant (or it has no versions).`,
-      'UnknownAgent',
-    );
+  let resolved: AgentVersionResolved;
+  if (input.agentVersionId) {
+    const row = await repos.getAgentVersionById(input.tenantId, input.agentVersionId);
+    if (!row) {
+      throw ApplicationFailure.nonRetryable(
+        `Agent version ${input.agentVersionId} is not available to this tenant.`,
+        'UnknownAgentVersion',
+      );
+    }
+    resolved = {
+      agentVersionId: row.id,
+      agentId: row.agent_id,
+      version: row.version,
+      model: row.model,
+      systemPrompt: row.system_prompt,
+      enabledTools: row.enabled_tools,
+      maxIterations: row.max_iterations,
+      agentName: input.agentName,
+    };
+  } else {
+    const latest = await repos.resolveAgentLatestVersion(input.tenantId, input.agentName);
+    if (!latest) {
+      throw ApplicationFailure.nonRetryable(
+        `No agent named "${input.agentName}" is available to this tenant (or it has no versions).`,
+        'UnknownAgent',
+      );
+    }
+    resolved = latest;
   }
   // Pin the gated-tool classification NOW (from the contract catalog) so the
   // workflow branches on this recorded set instead of the live bundled tier —
@@ -286,19 +318,40 @@ export async function appendToolResultsMessage(input: AppendToolResultsMessageIn
 
 // ---- Approval persistence (phase 1) ----
 
-/** Insert one pending approvals row per gated proposal + an audit entry. */
+/** Insert one pending approvals row per gated proposal + an audit entry. If the
+ *  run is TAINTED (it has ingested untrusted external web content), record that
+ *  prominently: tainted:true rides in each approvals row's proposal jsonb and in
+ *  the approval.requested audit detail, along with an explicit warning sentence,
+ *  so the human deciding KNOWS to scan the proposal for injected instructions.
+ *  Taint is read from the run row (set by a prior executeTool that ran a
+ *  taints:true tool); it only flips false->true, so this read is stable across
+ *  activity retries. */
 export async function persistApprovalsRequested(input: PersistApprovalsRequestedInput): Promise<void> {
+  const run = await repos.getRun(input.tenantId, input.runId);
+  const tainted = run?.tainted ?? false;
+
   await repos.insertApprovals(
     input.tenantId,
     input.runId,
-    input.proposals.map((p) => ({ toolUseId: p.toolUseId, toolName: p.toolName, proposal: p.proposal })),
+    input.proposals.map((p) => ({
+      toolUseId: p.toolUseId,
+      toolName: p.toolName,
+      // Structured proposal: what is proposed (input) + whether the run was
+      // tainted when it was proposed. GET /runs/:id surfaces both.
+      proposal: { input: p.proposal, tainted },
+    })),
   );
   await repos.appendAudit(input.tenantId, {
     actor: 'system',
     action: 'approval.requested',
     resourceType: 'run',
     resourceId: input.runId,
-    detail: { tool_use_ids: input.proposals.map((p) => p.toolUseId), tools: input.proposals.map((p) => p.toolName) },
+    detail: {
+      tool_use_ids: input.proposals.map((p) => p.toolUseId),
+      tools: input.proposals.map((p) => p.toolName),
+      tainted,
+      ...(tainted ? { note: TAINT_APPROVAL_WARNING } : {}),
+    },
     // deterministic per gated turn: the proposed tool_use_ids are stable, so a
     // retry re-keys identically; a later gated turn has different ids.
     dedupeKey: `${input.runId}:approval.requested:${input.proposals.map((p) => p.toolUseId).sort().join(',')}`,

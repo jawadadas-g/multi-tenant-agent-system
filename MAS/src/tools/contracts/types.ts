@@ -18,8 +18,11 @@
  */
 export type ToolRisk = 'read' | 'write' | 'gated';
 
-/** host = talks to the tenant's own systems (supplier portal, ERP, ...);
- *  platform = provided by the platform itself (web_search etc. — phases 1+). */
+/** host     = talks to the tenant's OWN systems (supplier portal, ERP, ...). The
+ *             impl set is chosen by TOOL_BACKEND (mock today, a real backend later).
+ *  platform = provided by the PLATFORM itself (datetime, calculator, web search,
+ *             URL fetch). Backend-independent: platform impls are ALWAYS
+ *             registered regardless of TOOL_BACKEND (see src/tools/registry.ts). */
 export type ToolCategory = 'host' | 'platform';
 
 export interface ToolContract {
@@ -34,4 +37,17 @@ export interface ToolContract {
   /** True when calling twice with the same input is safe. Non-idempotent tools
    *  rely on the workflow-derived idempotency key for exactly-once effects. */
   idempotent: boolean;
+  /** How much this call counts against a per-run tool budget. Defaults to 1 when
+   *  omitted. Expensive/external tools (web search, URL fetch) weigh more so a
+   *  run cannot make an unbounded number of them. */
+  costWeight?: number;
+  /** Tools that SHARE a single per-run cap (e.g. every 'web' tool draws from one
+   *  'web' budget). Ungrouped tools fall back to the version's optional
+   *  default_per_tool cap. Enforced in the executor (src/tools/executor.ts). */
+  budgetGroup?: string;
+  /** True when this tool's results are UNTRUSTED external content (fetched web
+   *  pages, search snippets). A successful call flags the run as tainted
+   *  (runs.tainted) so a human approving a later gated action knows the agent
+   *  has ingested content that may contain injected instructions. */
+  taints?: boolean;
 }

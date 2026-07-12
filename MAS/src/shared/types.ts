@@ -157,6 +157,11 @@ export interface AgentRunInput {
   tenantSlug: string;
   task: string;
   agentName: string;
+  /** The agent version the GATEWAY resolved and echoed on POST /runs. Passed so
+   *  the workflow pins the SAME version it echoed, closing the race where a new
+   *  version inserted between the gateway's resolve and the workflow's start
+   *  would otherwise let the pinned run diverge from the echoed response. */
+  agentVersionId: string;
 }
 
 // ---- Agent version resolution ----
@@ -164,6 +169,10 @@ export interface AgentRunInput {
 export interface LoadAgentVersionInput {
   tenantId: string;
   agentName: string;
+  /** When set, pin THIS exact version (verifying it is visible to the tenant)
+   *  instead of resolving the agent name to its latest version. The gateway
+   *  supplies it; name-resolution is only the fallback when it is absent. */
+  agentVersionId?: string;
 }
 
 /** The pinned agent version resolved at run start. The workflow keeps only

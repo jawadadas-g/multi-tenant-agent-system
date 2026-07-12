@@ -119,7 +119,11 @@ app.post('/runs', { preHandler: authenticate }, async (req, reply) => {
     await client.workflow.start('agentRun', {
       taskQueue: CONFIG.taskQueue,
       workflowId,
-      args: [{ runId, tenantId: tenant.id, tenantSlug: tenant.slug, task, agentName }],
+      // Pass the resolved agentVersionId so the workflow pins the SAME version
+      // this response echoes (closes the resolve-then-start version race).
+      args: [
+        { runId, tenantId: tenant.id, tenantSlug: tenant.slug, task, agentName, agentVersionId: version.agentVersionId },
+      ],
     });
   } catch (err) {
     // Don't leave a zombie 'queued' row if Temporal is down.
@@ -137,17 +141,38 @@ app.post('/runs', { preHandler: authenticate }, async (req, reply) => {
 });
 
 // ---- GET /runs/:id — run state + ordered events + pending approvals ----
+// Events are paginated by seq: ?events_after=<seq> returns only later events,
+// ?events_limit=<n> caps the page (default 200, max 500). When more remain, the
+// response carries events_next_after (the last seq returned) to fetch the next
+// page. Without params the behaviour is unchanged apart from the 200-event cap.
+const EVENTS_LIMIT_DEFAULT = 200;
+const EVENTS_LIMIT_MAX = 500;
+
+function parseNonNegInt(value: unknown): number | undefined {
+  if (typeof value !== 'string' || value.trim() === '') return undefined;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 0 ? n : undefined;
+}
+
 app.get('/runs/:id', { preHandler: authenticate }, async (req, reply) => {
   const tenant = req.tenant!;
   const { id } = req.params as { id: string };
   if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
 
-  const result = await repos.getRunWithEvents(tenant.id, id);
-  if (!result) return reply.code(404).send({ error: 'not_found' });
-  const { run, events } = result;
+  const run = await repos.getRun(tenant.id, id);
+  if (!run) return reply.code(404).send({ error: 'not_found' });
+
+  const query = (req.query ?? {}) as { events_after?: unknown; events_limit?: unknown };
+  const after = parseNonNegInt(query.events_after);
+  const requestedLimit = parseNonNegInt(query.events_limit);
+  const limit = Math.min(EVENTS_LIMIT_MAX, requestedLimit && requestedLimit > 0 ? requestedLimit : EVENTS_LIMIT_DEFAULT);
+
+  const { events, hasMore } = await repos.listEvents(tenant.id, id, { after, limit });
 
   // Pending approvals come straight from the approvals table (status='pending'),
-  // not parsed out of status events — targeted and always current.
+  // not parsed out of status events — targeted and always current. Each carries
+  // the run's taint flag so a human approver knows the agent has ingested
+  // untrusted external content before deciding.
   const pending = await repos.listPendingApprovals(tenant.id, id);
 
   return {
@@ -157,16 +182,19 @@ app.get('/runs/:id', { preHandler: authenticate }, async (req, reply) => {
     agent_version_id: run.agent_version_id,
     task: run.task,
     status: run.status,
+    tainted: run.tainted,
     final_answer: run.final_answer,
     pending_approvals: pending.map((p) => ({
       tool_use_id: p.tool_use_id,
       tool_name: p.tool_name,
       proposal: p.proposal,
+      tainted: run.tainted,
       requested_at: p.requested_at,
     })),
     created_at: run.created_at,
     updated_at: run.updated_at,
     events: events.map((e) => ({ seq: e.seq, type: e.type, content: e.content, created_at: e.created_at })),
+    ...(hasMore && events.length > 0 ? { events_next_after: events[events.length - 1].seq } : {}),
   };
 });
 
