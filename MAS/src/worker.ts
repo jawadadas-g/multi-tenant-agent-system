@@ -7,8 +7,13 @@ import './config'; // loads .env first
 import { Worker, NativeConnection } from '@temporalio/worker';
 import * as activities from './activities';
 import { TASK_QUEUE, TEMPORAL_ADDRESS } from './config';
+import { assertMasterKeyConfigured } from './crypto/secrets';
 
 async function run(): Promise<void> {
+  // Fail FAST on a missing/malformed MAS_MASTER_KEY (phase 4): secrets at rest
+  // are only as good as every process refusing to run without the key. (Host
+  // tool credentials will be decrypted worker-side in phase 5.)
+  assertMasterKeyConfigured();
   const connection = await NativeConnection.connect({ address: TEMPORAL_ADDRESS });
   try {
     const worker = await Worker.create({

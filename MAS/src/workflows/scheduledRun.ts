@@ -70,15 +70,27 @@ export async function scheduledRun(input: ScheduledRunInput): Promise<string> {
     scheduleDbId: input.scheduleDbId,
   });
 
-  // Disabled tenant (platform kill switch): no run was created — complete the
-  // fire without executing anything.
+  // Skipped fire: no run was created — complete without executing anything.
+  // Two causes (phase 4 added the second): the tenant is disabled (platform
+  // kill switch), or it is at its daily run limit (audited by the activity as
+  // 'schedule.fire_skipped_budget').
   if (created.skipped || !created.agentVersionId) {
-    return `Schedule fire skipped: tenant ${input.tenantSlug} is disabled.`;
+    return created.skipReason === 'run_limit_exceeded'
+      ? `Schedule fire skipped: tenant ${input.tenantSlug} is at its daily run limit.`
+      : `Schedule fire skipped: tenant ${input.tenantSlug} is disabled.`;
   }
 
   // Compose the UNCHANGED agentRun as a child under the same 'run-<runId>'
   // workflowId convention the gateway uses, so approvals/signals/console all
   // address this run identically to an API-started one.
+  //
+  // CANCELLATION (phase 4) propagates BOTH ways and is deliberately not caught
+  // here: POST /runs/:id/cancel targets the CHILD ('run-<runId>') directly —
+  // the child finalizes gracefully (status 'cancelled') and its
+  // CancelledFailure fails this wrapper, which is honest (the fire did not
+  // complete). Cancelling this wrapper cancels the child too (the default
+  // child-workflow cancellation type waits for the child's own graceful
+  // cancellation handling before this wrapper settles).
   return executeChild(agentRun, {
     workflowId,
     args: [
@@ -89,6 +101,7 @@ export async function scheduledRun(input: ScheduledRunInput): Promise<string> {
         task,
         agentName: input.agentName,
         agentVersionId: created.agentVersionId,
+        tokenLimit: created.tokenLimit ?? 0,
       },
     ],
   });

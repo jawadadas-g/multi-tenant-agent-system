@@ -14,6 +14,8 @@
  * activity is retried by the activity retry policy.
  */
 import { getServiceClient } from './client';
+import { getModelPricing } from '../config';
+import { decryptSecret, encryptSecret } from '../crypto/secrets';
 import type { AgentVersionResolved, RunStatus, RunEventType, RunTriggerType } from '../shared/types';
 
 export interface TenantRow {
@@ -21,6 +23,10 @@ export interface TenantRow {
   slug: string;
   name: string;
   enabled: boolean;
+  /** Phase 4: max runs this tenant may START per UTC day (run-start check). */
+  daily_run_limit: number;
+  /** Phase 4: token ceiling passed into each run's workflow input. */
+  daily_token_limit: number;
 }
 
 export interface RunRow {
@@ -41,6 +47,14 @@ export interface RunRow {
   /** Phase 3: the webhook_deliveries.id or schedules.id that caused the run
    *  (NULL for 'api'). */
   trigger_ref: string | null;
+  /** Phase 4 usage totals — RECOMPUTED from messages.usage after each model
+   *  call (recomputeRunUsage), never accumulated, so activity retries cannot
+   *  double-count. tokens_in folds in cache-creation tokens. */
+  tokens_in: number;
+  tokens_out: number;
+  cache_read_tokens: number;
+  model_calls: number;
+  est_cost_usd: number;
   created_at: string;
   updated_at: string;
 }
@@ -136,7 +150,7 @@ function truncateDeep(value: unknown, cap: number): unknown {
 export async function findTenantByApiKeyHash(apiKeyHash: string): Promise<TenantRow | null> {
   const { data, error } = await db()
     .from('tenants')
-    .select('id, slug, name, enabled')
+    .select('id, slug, name, enabled, daily_run_limit, daily_token_limit')
     .eq('api_key_hash', apiKeyHash)
     .eq('enabled', true)
     .maybeSingle();
@@ -171,12 +185,47 @@ export async function isTenantEnabled(tenantId: string): Promise<boolean> {
 export async function findTenantBySlug(slug: string): Promise<TenantRow | null> {
   const { data, error } = await db()
     .from('tenants')
-    .select('id, slug, name, enabled')
+    .select('id, slug, name, enabled, daily_run_limit, daily_token_limit')
     .eq('slug', slug)
     .eq('enabled', true)
     .maybeSingle();
   if (error) fail('findTenantBySlug', error.message);
   return (data as TenantRow | null) ?? null;
+}
+
+/** Phase 4: the tenant's budget limits, for paths that hold only a tenantId
+ *  (the createScheduledRun activity — API/webhook paths already carry the
+ *  limits on the row their auth lookup returned). Returns null for a missing
+ *  tenant. */
+export async function getTenantLimits(
+  tenantId: string,
+): Promise<{ dailyRunLimit: number; dailyTokenLimit: number } | null> {
+  const { data, error } = await db()
+    .from('tenants')
+    .select('daily_run_limit, daily_token_limit')
+    .eq('id', tenantId)
+    .maybeSingle();
+  if (error) fail('getTenantLimits', error.message);
+  if (!data) return null;
+  const row = data as { daily_run_limit: number; daily_token_limit: number };
+  return { dailyRunLimit: row.daily_run_limit, dailyTokenLimit: row.daily_token_limit };
+}
+
+/** Phase 4: how many runs this tenant has STARTED today (created_at >= start of
+ *  the current UTC day). Backs the daily_run_limit check at run start. The
+ *  check-then-insert is not atomic — two concurrent starts can both pass at
+ *  exactly the limit — which is acceptable for a soft budget (documented in the
+ *  README); the point is stopping runaway volume, not billing-grade precision. */
+export async function countRunsToday(tenantId: string): Promise<number> {
+  const dayStart = new Date();
+  dayStart.setUTCHours(0, 0, 0, 0);
+  const { count, error } = await db()
+    .from('runs')
+    .select('id', { count: 'exact', head: true })
+    .eq('tenant_id', tenantId)
+    .gte('created_at', dayStart.toISOString());
+  if (error) fail('countRunsToday', error.message);
+  return count ?? 0;
 }
 
 // ---- agents / agent_versions (definitions as data) ------------------------
@@ -419,19 +468,25 @@ export async function createAgentVersion(
 
 // ---- runs ----
 
-/** The tenant's recent runs (newest first) for the console's run history. */
-export async function listRuns(
-  tenantId: string,
-  limit = 50,
-): Promise<Array<Pick<RunRow, 'id' | 'agent_name' | 'status' | 'tainted' | 'task' | 'created_at' | 'agent_version_id' | 'trigger_type' | 'trigger_ref'>>> {
+/** The tenant's recent runs (newest first) for the console's run history.
+ *  Includes the phase-4 usage totals so the list can show per-run cost. */
+type RunListRow = Pick<
+  RunRow,
+  | 'id' | 'agent_name' | 'status' | 'tainted' | 'task' | 'created_at' | 'agent_version_id'
+  | 'trigger_type' | 'trigger_ref' | 'tokens_in' | 'tokens_out' | 'cache_read_tokens' | 'model_calls' | 'est_cost_usd'
+>;
+
+export async function listRuns(tenantId: string, limit = 50): Promise<RunListRow[]> {
   const { data, error } = await db()
     .from('runs')
-    .select('id, agent_name, status, tainted, task, created_at, agent_version_id, trigger_type, trigger_ref')
+    .select(
+      'id, agent_name, status, tainted, task, created_at, agent_version_id, trigger_type, trigger_ref, tokens_in, tokens_out, cache_read_tokens, model_calls, est_cost_usd',
+    )
     .eq('tenant_id', tenantId)
     .order('created_at', { ascending: false })
     .limit(limit);
   if (error) fail('listRuns', error.message);
-  return (data as Array<Pick<RunRow, 'id' | 'agent_name' | 'status' | 'tainted' | 'task' | 'created_at' | 'agent_version_id' | 'trigger_type' | 'trigger_ref'>>) ?? [];
+  return (data as RunListRow[]) ?? [];
 }
 
 /** Create the run row. Idempotent on the id (ON CONFLICT DO NOTHING): the
@@ -508,7 +563,10 @@ export async function updateRunStatus(tenantId: string, runId: string, status: R
 export async function setRunEnd(
   tenantId: string,
   runId: string,
-  end: { status: Extract<RunStatus, 'completed' | 'capped' | 'failed'>; finalAnswer?: string },
+  end: {
+    status: Extract<RunStatus, 'completed' | 'capped' | 'failed' | 'budget_exceeded' | 'killed' | 'cancelled'>;
+    finalAnswer?: string;
+  },
 ): Promise<void> {
   const { error } = await db()
     .from('runs')
@@ -606,15 +664,30 @@ export async function listEvents(
 
 // ---- messages (canonical Anthropic-format conversation) ----
 
+/** Per-model-call token usage, stored on the assistant message row it belongs
+ *  to (phase 4). Riding the (run_id, seq)-idempotent message write is what
+ *  makes usage exactly-once: a re-billed callClaude retry OVERWRITES the same
+ *  row, so its usage replaces (never adds to) the earlier attempt's. */
+export interface MessageUsage {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  /** The model that billed these tokens, so recomputeRunUsage prices each call
+   *  correctly even if versions/models vary across a run's lifetime. */
+  model: string;
+}
+
 /** Append/overwrite one canonical message row. VERBATIM — never truncated (the
  *  model needs the exact turns on the next call). Upsert on (run_id, seq)
  *  OVERWRITES on conflict: an assistant turn re-generated by a re-billed
  *  callClaude retry must end up matching the control data the workflow acted
  *  on, and the last-recorded attempt is always the final writer. User messages
- *  (task, tool_results) are deterministic, so overwrite == no-op for them. */
+ *  (task, tool_results) are deterministic, so overwrite == no-op for them.
+ *  `usage` (phase 4) is set only on assistant rows, by callClaude. */
 export async function appendMessage(
   tenantId: string,
-  message: { runId: string; seq: number; role: 'user' | 'assistant'; content: unknown },
+  message: { runId: string; seq: number; role: 'user' | 'assistant'; content: unknown; usage?: MessageUsage },
 ): Promise<void> {
   const { error } = await db()
     .from('messages')
@@ -625,10 +698,74 @@ export async function appendMessage(
         seq: message.seq,
         role: message.role,
         content: message.content,
+        usage: message.usage ?? null,
       },
       { onConflict: 'run_id,seq' },
     );
   if (error) fail('appendMessage', error.message);
+}
+
+/**
+ * Phase 4: RECOMPUTE (never accumulate) the run's usage totals from
+ * messages.usage and write them onto the runs row. Called from the callClaude
+ * activity right after the assistant-message write. Why recompute: `+=` in a
+ * retried activity double-counts (a retry after the commit/record crash window
+ * re-adds), whereas re-summing rows that are themselves idempotent on
+ * (run_id, seq) lands on the same totals no matter how many times it re-runs.
+ *
+ * tokens_in folds in cache-CREATION tokens (input tokens that were written to
+ * cache — Anthropic reports them outside input_tokens) so no token category is
+ * invisible to budget checks; cache reads stay their own column because they
+ * are ~10x cheaper and worth seeing separately. est_cost_usd prices each call
+ * with its own model's rates (PRICING in src/config.ts).
+ *
+ * Returns the run's total tokens (in + out + cache reads) — what the workflow
+ * compares against its tokenLimit.
+ */
+export async function recomputeRunUsage(tenantId: string, runId: string): Promise<number> {
+  const { data, error } = await db()
+    .from('messages')
+    .select('usage')
+    .eq('tenant_id', tenantId)
+    .eq('run_id', runId)
+    .not('usage', 'is', null);
+  if (error) fail('recomputeRunUsage', error.message);
+
+  let tokensIn = 0;
+  let tokensOut = 0;
+  let cacheRead = 0;
+  let calls = 0;
+  let costUsd = 0;
+  for (const row of (data as Array<{ usage: MessageUsage }>) ?? []) {
+    const u = row.usage;
+    if (!u) continue;
+    calls += 1;
+    tokensIn += (u.input_tokens ?? 0) + (u.cache_creation_tokens ?? 0);
+    tokensOut += u.output_tokens ?? 0;
+    cacheRead += u.cache_read_tokens ?? 0;
+    const p = getModelPricing(u.model ?? '');
+    costUsd +=
+      ((u.input_tokens ?? 0) / 1_000_000) * p.inputPerMTok +
+      ((u.output_tokens ?? 0) / 1_000_000) * p.outputPerMTok +
+      ((u.cache_read_tokens ?? 0) / 1_000_000) * p.cacheReadPerMTok +
+      ((u.cache_creation_tokens ?? 0) / 1_000_000) * p.cacheWritePerMTok;
+  }
+
+  const { error: upErr } = await db()
+    .from('runs')
+    .update({
+      tokens_in: tokensIn,
+      tokens_out: tokensOut,
+      cache_read_tokens: cacheRead,
+      model_calls: calls,
+      est_cost_usd: Number(costUsd.toFixed(6)),
+      updated_at: new Date().toISOString(),
+    })
+    .eq('tenant_id', tenantId)
+    .eq('id', runId);
+  if (upErr) fail('recomputeRunUsage', upErr.message);
+
+  return tokensIn + tokensOut + cacheRead;
 }
 
 /** The full ordered conversation for a run, as the model consumes it. */
@@ -656,7 +793,7 @@ export async function insertToolCall(
     risk: string | null;
     input: unknown;
     outputPreview: string;
-    outcome: 'ok' | 'error' | 'denied_not_enabled' | 'denied_budget';
+    outcome: 'ok' | 'error' | 'denied_not_enabled' | 'denied_budget' | 'denied_tenant_disabled';
     approved: boolean | null;
     idempotencyKey: string;
     startedAt: string;
@@ -791,11 +928,13 @@ export interface WebhookSourceRow {
 
 /**
  * Register a webhook source. The secret is generated by the GATEWAY (32 random
- * bytes, hex) and stored plaintext — HMAC verification needs the raw value;
- * encrypting at rest is deferred to the phase-4 vault (see the migration
- * comment). Returns null on a (tenant_id, slug) unique violation so the
- * gateway can answer 409 instead of 500. The returned row does NOT echo the
- * secret — the gateway already holds the value it generated.
+ * bytes, hex) and stored ENCRYPTED AT REST (phase 4): it is run through
+ * encryptSecret (AES-256-GCM under MAS_MASTER_KEY, src/crypto/secrets.ts)
+ * HERE — inside the only function that can write one — so no caller can
+ * accidentally persist a plaintext secret. Returns null on a (tenant_id, slug)
+ * unique violation so the gateway can answer 409 instead of 500. The returned
+ * row does NOT echo the secret — the gateway already holds the value it
+ * generated (and returns it to the caller exactly once).
  */
 export async function createWebhookSource(
   tenantId: string,
@@ -808,7 +947,7 @@ export async function createWebhookSource(
       slug: spec.slug,
       description: spec.description,
       agent_name: spec.agentName,
-      secret: spec.secret,
+      secret: encryptSecret(spec.secret),
     })
     .select('id, slug, description, agent_name, enabled, created_at')
     .single();
@@ -848,8 +987,11 @@ export async function disableWebhookSource(tenantId: string, sourceId: string): 
  * THE dedicated verify path — the ONLY function that reads a webhook secret
  * after creation. Resolves the ENABLED source by (tenant, slug) for the ingest
  * route; unknown and disabled sources both return null (404-indistinguishable).
- * The secret goes straight into the gateway's HMAC comparison and is never
- * echoed anywhere.
+ * The stored value is DECRYPTED here (phase 4) — decryptSecret transparently
+ * accepts legacy plaintext rows (returned as-is with a warning) so a phase-3
+ * database keeps verifying during rollout; `npm run secrets:encrypt` converts
+ * them in place. The plaintext goes straight into the gateway's HMAC
+ * comparison and is never echoed or logged anywhere.
  */
 export async function getWebhookSourceForIngest(
   tenantId: string,
@@ -863,7 +1005,9 @@ export async function getWebhookSourceForIngest(
     .eq('enabled', true)
     .maybeSingle();
   if (error) fail('getWebhookSourceForIngest', error.message);
-  return (data as { id: string; agent_name: string; secret: string } | null) ?? null;
+  if (!data) return null;
+  const row = data as { id: string; agent_name: string; secret: string };
+  return { ...row, secret: decryptSecret(row.secret) };
 }
 
 // ---- webhook_deliveries (phase 3: the idempotency ledger) -------------------

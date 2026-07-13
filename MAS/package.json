@@ -9,6 +9,8 @@
     "seed": "tsx scripts/seed-tenants.ts && tsx scripts/seed-agents.ts",
     "seed:agents": "tsx scripts/seed-agents.ts",
     "e2e": "tsx scripts/e2e-spine.ts",
+    "secrets:encrypt": "tsx scripts/rotate-encrypt-secrets.ts",
+    "retention": "tsx scripts/retention.ts",
     "test:tools": "tsx scripts/test-tools.ts",
     "test:console": "tsx scripts/test-console-api.ts",
     "test:webhooks": "tsx scripts/test-webhooks.ts",

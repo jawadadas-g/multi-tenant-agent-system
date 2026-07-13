@@ -727,6 +727,35 @@ async function main(): Promise<void> {
     }
   }
 
+  // ---- 17. prospect-researcher: the first real product agent (phase 4) ----
+  // Gated behind E2E_RESEARCH=1 (default OFF): it makes real web searches +
+  // fetches and burns real tokens. It also NEEDS a search backend — without
+  // SEARXNG_URL web_search returns "unavailable", so the run can't research and
+  // the web/taint assertions can't hold; skip cleanly in that case.
+  console.log('\n-- 17. prospect-researcher (real product agent) --');
+  if (process.env.E2E_RESEARCH !== '1') {
+    skip('prospect-researcher researches a company and produces a sourced report', 'E2E_RESEARCH!=1 (costs real search + tokens)');
+  } else if (!CONFIG.searxngUrl) {
+    skip('prospect-researcher researches a company and produces a sourced report', 'SEARXNG_URL not set (web_search unavailable)');
+  } else {
+    const research = await api(acmeKey, 'POST', '/runs', {
+      agent_name: 'prospect-researcher',
+      task: 'Research the company: Anthropic (anthropic.com)',
+    });
+    check('POST prospect-researcher run -> 201', research.status === 201, `status=${research.status}`);
+    // It should not gate (it has no gated tools), but reject defensively so a
+    // stray proposal can't hang the suite.
+    const researchView = await driveRejectingGates(acmeKey, research.json.run_id, 'e2e: research needs no gated call');
+    check('prospect-researcher run reaches completed', researchView.status === 'completed', `status=${researchView.status}`);
+    const answer = researchView.final_answer ?? '';
+    check('final_answer contains the "Company Snapshot" section', answer.includes('Company Snapshot'), answer.slice(0, 80));
+    check('final_answer contains the "Sources" section', answer.includes('Sources'), answer.slice(-120));
+    check('the run called web_search at least once with outcome ok',
+      (await toolCallsFor(research.json.run_id)).some((c) => c.tool_name === 'web_search' && c.outcome === 'ok'));
+    const { data: researchRow } = await db.from('runs').select('tainted').eq('id', research.json.run_id).single();
+    check('the research run is tainted (it ingested external web content)', (researchRow as any)?.tainted === true);
+  }
+
   // ---- summary ----
   const failed = results.filter((r) => !r.pass);
   console.log('\n============================================================');

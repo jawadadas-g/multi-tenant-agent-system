@@ -168,13 +168,28 @@ export async function callClaude(input: CallClaudeInput): Promise<ModelTurnContr
 
   // Persist the assistant turn VERBATIM (canonical) + the agent.message audit
   // event. Overwrite both so a re-billed retry leaves them matching the
-  // control data returned below.
+  // control data returned below. The call's token usage rides WITH the
+  // assistant row (phase 4): the (run_id, seq) overwrite-upsert is what makes
+  // usage exactly-once across retries — the last-recorded attempt's usage
+  // replaces (never adds to) an earlier crashed attempt's.
   await repos.appendMessage(input.tenantId, {
     runId: input.runId,
     seq: input.assistantSeq,
     role: 'assistant',
     content: turn.content,
+    usage: {
+      input_tokens: turn.usage.inputTokens,
+      output_tokens: turn.usage.outputTokens,
+      cache_read_tokens: turn.usage.cacheReadTokens,
+      cache_creation_tokens: turn.usage.cacheCreationTokens,
+      model: version.model,
+    },
   });
+  // Recompute (never accumulate) the run's totals from messages.usage and
+  // mirror them onto the runs row; the returned total goes back to the
+  // workflow for its tokenLimit comparison. A retry of this activity re-sums
+  // the same idempotent rows — it cannot double-count.
+  const runTotalTokens = await repos.recomputeRunUsage(input.tenantId, input.runId);
   await repos.insertEvent(
     input.tenantId,
     {
@@ -205,7 +220,7 @@ export async function callClaude(input: CallClaudeInput): Promise<ModelTurnContr
     .join('\n')
     .trim();
 
-  return { stopReason: turn.stopReason, toolUses, text, hasText: text.length > 0 };
+  return { stopReason: turn.stopReason, toolUses, text, hasText: text.length > 0, runTotalTokens };
 }
 
 /**
@@ -255,7 +270,25 @@ export async function finalizeTrace(input: FinalizeTraceInput): Promise<void> {
 export async function createScheduledRun(input: CreateScheduledRunInput): Promise<CreateScheduledRunResult> {
   if (!(await repos.isTenantEnabled(input.tenantId))) {
     // Disabled tenant — do not create a run or burn tokens; the wrapper returns.
-    return { skipped: true, agentVersionId: null };
+    return { skipped: true, skipReason: 'tenant_disabled', agentVersionId: null };
+  }
+
+  // DAILY RUN LIMIT (phase 4): the HTTP paths answer 429 at run start; a
+  // schedule fire has no caller to answer, so an over-limit fire is SKIPPED —
+  // no run row, no model call — and recorded as an audit row so the silence is
+  // explainable. dedupeKey is the fire's deterministic runId, so an activity
+  // retry cannot double-write the audit entry.
+  const limits = await repos.getTenantLimits(input.tenantId);
+  if (limits && (await repos.countRunsToday(input.tenantId)) >= limits.dailyRunLimit) {
+    await repos.appendAudit(input.tenantId, {
+      actor: 'system',
+      action: 'schedule.fire_skipped_budget',
+      resourceType: 'schedule',
+      resourceId: input.scheduleDbId,
+      detail: { daily_run_limit: limits.dailyRunLimit, agent_name: input.agentName },
+      dedupeKey: `${input.runId}:schedule.fire_skipped_budget`,
+    });
+    return { skipped: true, skipReason: 'run_limit_exceeded', agentVersionId: null };
   }
 
   const version = await repos.resolveAgentLatestVersion(input.tenantId, input.agentName);
@@ -293,7 +326,13 @@ export async function createScheduledRun(input: CreateScheduledRunInput): Promis
     dedupeKey: `${input.runId}:run.created`,
   });
 
-  return { skipped: false, agentVersionId: version.agentVersionId };
+  return {
+    skipped: false,
+    agentVersionId: version.agentVersionId,
+    // The tenant's token ceiling rides into the child agentRun's input, same
+    // as the gateway resolving it at POST /runs (0 would mean unlimited).
+    tokenLimit: limits?.dailyTokenLimit ?? 0,
+  };
 }
 
 /** The current wall-clock time as an ISO string. Exists ONLY as the

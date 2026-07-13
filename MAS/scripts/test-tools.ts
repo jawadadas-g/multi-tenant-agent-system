@@ -17,15 +17,30 @@
  *     private-resolving hostname refused; a public URL succeeds)
  *   - per-run tool budgets (denied over budget; denied/error rows don't consume)
  *   - structured errors for an unknown timezone and an oversized expression
+ *
+ * NO-DB MODE (phase 4, for CI's dependency-free 'static' job): when
+ * SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are unset, the suite calls the
+ * PLATFORM IMPLS directly instead of the full executor pipeline (whose
+ * enabled-check / budget counter / persistence steps all need Postgres). The
+ * security-critical assertions — calculator sandboxing, every SSRF refusal,
+ * datetime/oversize structured errors — are properties of the impls and the
+ * guard, so they run EVERYWHERE; the DB-dependent cases (budgets, the taint
+ * flag, persisted outcomes) SKIP via the existing assert-skip pattern.
  */
 import crypto from 'node:crypto';
 import { CONFIG } from '../src/config';
 import { getServiceClient } from '../src/db/client';
 import { runToolCall } from '../src/tools/executor';
+import { PLATFORM_IMPLS } from '../src/tools/impl/platform';
 import { assertPublicHttpUrl } from '../src/tools/impl/platform/ssrf';
 import type { ExecuteToolInput, ExecuteToolResult } from '../src/shared/types';
 
-const db = getServiceClient();
+// Mode is decided on the RAW env (CONFIG defaults SUPABASE_URL to localhost
+// even when unset, which is not "configured").
+const DB_AVAILABLE = !!(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY);
+// Never dereferenced in no-DB mode: every caller is behind a DB_AVAILABLE
+// guard (setup/teardown/seed/outcome readers), enforced by the flow in main().
+const db = DB_AVAILABLE ? getServiceClient() : (null as unknown as ReturnType<typeof getServiceClient>);
 
 // ---- tiny assertion harness (mirrors the e2e) ----
 const results: Array<{ name: string; pass: boolean; detail: string }> = [];
@@ -66,6 +81,7 @@ interface RunCtx {
 /** Delete everything owned by the test tenant, children first (FK order). Safe
  *  to call before AND after a run so a crashed prior run cannot wedge the next. */
 async function teardown(tenantId: string): Promise<void> {
+  if (!DB_AVAILABLE) return; // no fixtures were created
   const { data: runRows } = await db.from('runs').select('id').eq('tenant_id', tenantId);
   const runIds = (runRows ?? []).map((r: any) => r.id as string);
   for (const table of ['tool_calls', 'events', 'messages', 'approvals']) {
@@ -81,6 +97,11 @@ async function teardown(tenantId: string): Promise<void> {
 }
 
 async function setup(): Promise<Fixture> {
+  if (!DB_AVAILABLE) {
+    // No-DB mode: no fixtures exist; the placeholder ids are never sent
+    // anywhere (runTool short-circuits to the impls before any DB touch).
+    return { tenantId: TENANT_ID, agentId: 'no-db', versionId: 'no-db', budgetVersionId: 'no-db' };
+  }
   await teardown(TENANT_ID);
   const { error: tErr } = await db.from('tenants').insert({
     id: TENANT_ID,
@@ -134,9 +155,10 @@ async function setup(): Promise<Fixture> {
 }
 
 /** Create a fresh throwaway run row (FK target for tool_calls/events), pinned to
- *  the given version. */
+ *  the given version. No-DB mode: just an identity — nothing to insert. */
 async function makeRun(fx: Fixture, versionId: string): Promise<RunCtx> {
   const runId = crypto.randomUUID();
+  if (!DB_AVAILABLE) return { id: runId, versionId };
   const { error } = await db.from('runs').insert({
     id: runId,
     tenant_id: fx.tenantId,
@@ -160,6 +182,21 @@ async function runTool(
   opts: { approved?: boolean } = {},
 ): Promise<ExecuteToolResult> {
   const toolUseId = `tu_${crypto.randomBytes(8).toString('hex')}`;
+  // No-DB mode: call the platform IMPL directly — the impls are pure of the
+  // DB (network/Intl/mathjs only), so the security assertions hold identically;
+  // what is NOT exercised here is the executor pipeline around them
+  // (enabled-check, budgets, persistence), which the DB mode covers.
+  if (!DB_AVAILABLE) {
+    const impl = PLATFORM_IMPLS[toolName];
+    if (!impl) throw new Error(`no platform impl for "${toolName}"`);
+    const content = await impl(toolInput, {
+      tenantId: fx.tenantId,
+      tenantSlug: TENANT_SLUG,
+      runId: ctx.id,
+      idempotencyKey: `tooltest-${toolUseId}`,
+    });
+    return { toolUseId, outcome: 'ok', content };
+  }
   const seq = (seqByRun.get(ctx.id) ?? 0) + 1;
   seqByRun.set(ctx.id, seq);
   const input: ExecuteToolInput = {
@@ -237,7 +274,12 @@ async function networkAvailable(): Promise<boolean> {
 }
 
 async function main(): Promise<void> {
-  console.log('\n== Executor-level tool tests (runToolCall, no Temporal) ==\n');
+  console.log('\n== Executor-level tool tests (runToolCall, no Temporal) ==');
+  console.log(
+    DB_AVAILABLE
+      ? '   mode: full executor pipeline (Supabase configured)\n'
+      : '   mode: NO-DB — platform impls direct; DB-dependent cases SKIP (SUPABASE_URL unset)\n',
+  );
   const fx = await setup();
   const online = await networkAvailable();
 
@@ -430,8 +472,14 @@ async function main(): Promise<void> {
             res.content.includes('END EXTERNAL CONTENT'),
           res.content.slice(0, 90),
         );
-        const { data: runRow } = await db.from('runs').select('tainted').eq('id', run.id).single();
-        check('a successful fetch_url flags the run tainted (taints:true)', (runRow as any)?.tainted === true);
+        // The taint FLAG lives on the runs row, written by the executor — a
+        // DB-only effect, so it only asserts in DB mode.
+        if (DB_AVAILABLE) {
+          const { data: runRow } = await db.from('runs').select('tainted').eq('id', run.id).single();
+          check('a successful fetch_url flags the run tainted (taints:true)', (runRow as any)?.tainted === true);
+        } else {
+          skip('a successful fetch_url flags the run tainted', 'no DB (SUPABASE_URL unset)');
+        }
       } else {
         skip('fetch_url fetches https://example.com', 'offline');
         skip('a successful fetch_url flags the run tainted', 'offline');
@@ -440,7 +488,13 @@ async function main(): Promise<void> {
 
     // ---- per-run tool budgets ---- (budgeted version: tool_budgets {web:6})
     console.log('\n-- per-run tool budgets (web cap = 6, web tools cost 2) --');
-    {
+    if (!DB_AVAILABLE) {
+      // Budgets are enforced in the executor from persisted tool_calls rows, so
+      // they cannot be exercised without Postgres. SKIP (the security-critical
+      // sandboxing/SSRF assertions above already ran DB-free).
+      skip('a web-group call over budget is denied_budget (persisted) with a structured error', 'no DB (SUPABASE_URL unset)');
+      skip("denied/error tool calls do NOT consume budget (only 'ok' does)", 'no DB (SUPABASE_URL unset)');
+    } else {
       // DENIED: 3 prior 'ok' web calls => used 6 (=cap). A 4th web call needs 2
       // more -> 8 > 6 -> denied_budget BEFORE execution (so no network needed).
       // (web tools cost 2, so a budget of 6 admits 3 web calls; the 4th is

@@ -1,0 +1,165 @@
+name: MAS CI
+
+# The MAS platform's CI. Two tiers:
+#   * static  — always runs, needs NOTHING external: install, typecheck, and the
+#               executor-level tool tests in their NO-DB mode (SUPABASE_URL
+#               unset -> platform impls direct; the security-critical
+#               calculator-sandbox / SSRF / datetime assertions run, the
+#               DB-dependent budget/taint cases SKIP). This is the gate every
+#               push and PR must pass.
+#   * e2e     — the full platform end-to-end, but ONLY when an ANTHROPIC_API_KEY
+#               secret is configured on the repo (real model calls cost money,
+#               so forks and secretless repos skip it rather than fail). Brings
+#               up Temporal + a local Supabase, seeds, runs the worker + gateway,
+#               and drives e2e + webhooks + console suites. SEARXNG_URL is left
+#               unset, so the web cases SKIP as designed.
+on:
+  push:
+    paths:
+      - 'MAS/**'
+      - '.github/workflows/mas-ci.yml'
+  pull_request:
+    paths:
+      - 'MAS/**'
+      - '.github/workflows/mas-ci.yml'
+
+defaults:
+  run:
+    working-directory: MAS
+
+jobs:
+  # ---- always-on: install, typecheck, DB-free tool tests ----
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: MAS/package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Typecheck
+        run: npx tsc --noEmit
+      - name: Tool tests (no-DB mode)
+        # No SUPABASE_URL and no MAS_MASTER_KEY on purpose: test:tools needs
+        # neither (it touches no secrets and runs the impls directly here).
+        run: npm run test:tools
+
+  # ---- gate: is a model key configured? (secrets can't be used in job `if`
+  #      directly, so surface presence as a job output) ----
+  check-secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      has_anthropic: ${{ steps.check.outputs.has_anthropic }}
+    steps:
+      - id: check
+        working-directory: .
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -n "$ANTHROPIC_API_KEY" ]; then
+            echo "has_anthropic=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_anthropic=false (skipping e2e)"
+            echo "has_anthropic=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ---- full end-to-end (only when a model key exists) ----
+  e2e:
+    needs: [static, check-secrets]
+    if: needs.check-secrets.outputs.has_anthropic == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: MAS/package-lock.json
+      - name: Install
+        run: npm ci
+
+      # Temporal dev server (in-memory) in the background.
+      - name: Install Temporal CLI
+        uses: temporalio/setup-temporal@v0
+      - name: Start Temporal dev server
+        working-directory: .
+        run: |
+          temporal server start-dev --headless --log-level error > temporal.log 2>&1 &
+          echo "waiting for Temporal on :7233…"
+          for i in $(seq 1 30); do
+            if temporal operator cluster health >/dev/null 2>&1; then echo "Temporal up"; exit 0; fi
+            sleep 2
+          done
+          echo "Temporal did not become healthy"; cat temporal.log; exit 1
+
+      # Local Supabase stack (Docker is preinstalled on ubuntu-latest). Mirror
+      # the infra-up exclusions — the platform uses only db + REST + kong.
+      - name: Install Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+      - name: Start Supabase (applies migrations)
+        run: supabase start -x realtime,storage-api,imgproxy,mailpit,edge-runtime,logflare,vector,supavisor
+
+      - name: Export env (Supabase creds + a fresh master key)
+        run: |
+          # Write SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY straight into the job env.
+          supabase status -o env \
+            --override-name api.url=SUPABASE_URL \
+            --override-name auth.service_role_key=SUPABASE_SERVICE_ROLE_KEY \
+            >> "$GITHUB_ENV"
+          # A throwaway 32-byte master key so the gateway + worker will start.
+          echo "MAS_MASTER_KEY=$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")" >> "$GITHUB_ENV"
+          # (SEARXNG_URL + Langfuse keys deliberately unset -> web cases SKIP,
+          #  tracing degrades to a warning.)
+
+      - name: Seed tenants + agents
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: npm run seed
+
+      - name: Start worker + gateway
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          npm run worker > worker.log 2>&1 &
+          npm run gateway > gateway.log 2>&1 &
+          echo "waiting for the gateway on :8787…"
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8787/healthz >/dev/null 2>&1; then echo "gateway healthy"; exit 0; fi
+            sleep 2
+          done
+          echo "gateway did not become healthy"; cat gateway.log; exit 1
+
+      - name: e2e (platform exit test)
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: npm run e2e
+
+      - name: Webhook ingest tests
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: npm run test:webhooks
+
+      - name: Console API tests
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: npm run test:console
+
+      # Logs are the only way to debug a failed background service after the fact.
+      - name: Upload service logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mas-e2e-logs
+          path: |
+            MAS/worker.log
+            MAS/gateway.log
+            temporal.log
+          if-no-files-found: ignore

@@ -70,7 +70,21 @@ export async function runToolCall(input: ExecuteToolInput): Promise<ExecuteToolR
 
   const risk = registered.contract.risk;
 
-  // 2. Enabled check: reload the pinned version and refuse tools it never
+  // 2. KILL SWITCH (phase 4): tenants.enabled=false must halt every in-flight
+  //    run at its next tool boundary, not just block new requests. The check
+  //    lives HERE — before the enabled/validate/gate steps and before ANY
+  //    execution — because the executor is the one chokepoint every tool call
+  //    passes through. The distinct outcome (not 'error') lets the workflow
+  //    recognise an all-denied turn and stop the run with terminal status
+  //    'killed'. Checked per call: flipping the flag takes effect within one
+  //    tool boundary of every running workflow.
+  if (!(await repos.isTenantEnabled(input.tenantId))) {
+    return finish(input, startedAt, 'denied_tenant_disabled', risk, JSON.stringify({
+      error: 'This tenant is currently disabled by the platform operator. No tools can execute.',
+    }));
+  }
+
+  // 3. Enabled check: reload the pinned version and refuse tools it never
   //    enabled. A missing/invisible version is a permanent misconfiguration.
   const version = await repos.getAgentVersionById(input.tenantId, input.agentVersionId);
   if (!version) {
@@ -85,7 +99,7 @@ export async function runToolCall(input: ExecuteToolInput): Promise<ExecuteToolR
     }));
   }
 
-  // 3. Validate input against the contract's JSON schema.
+  // 4. Validate input against the contract's JSON schema.
   const validate = getValidator(toolName, registered.contract.inputSchema);
   if (!validate(input.toolInput)) {
     const details = (validate.errors ?? []).map((e) => `${e.instancePath || '(root)'} ${e.message ?? ''}`.trim());
@@ -95,14 +109,14 @@ export async function runToolCall(input: ExecuteToolInput): Promise<ExecuteToolR
     }));
   }
 
-  // 4. Risk check: gated tools DO NOT execute here without explicit approval.
+  // 5. Risk check: gated tools DO NOT execute here without explicit approval.
   //    Return a marker (nothing executed, nothing persisted — the workflow
   //    records the approval flow itself) so it routes to the approval gate.
   if (risk === 'gated' && !input.approved) {
     return { toolUseId, outcome: 'gated', content: '' };
   }
 
-  // 5. Budget check: enforce the pinned version's per-run tool budgets. Reached
+  // 6. Budget check: enforce the pinned version's per-run tool budgets. Reached
   //    only for tools that WOULD execute (read tools + approved gated tools).
   //    Over budget -> denied_budget structured error, persisted like any other
   //    outcome but EXCLUDED from the count (only 'ok' consumes budget).
@@ -111,7 +125,7 @@ export async function runToolCall(input: ExecuteToolInput): Promise<ExecuteToolR
     return finish(input, startedAt, 'denied_budget', risk, budgetError);
   }
 
-  // 6. Execute. Impl throws propagate: ApplicationFailure.nonRetryable (e.g.
+  // 7. Execute. Impl throws propagate: ApplicationFailure.nonRetryable (e.g.
   //    unknown tenant) fails the run fast; anything else is retried.
   const raw = await registered.impl(input.toolInput, {
     tenantId: input.tenantId,
@@ -120,7 +134,7 @@ export async function runToolCall(input: ExecuteToolInput): Promise<ExecuteToolR
     idempotencyKey: input.idempotencyKey,
   });
 
-  // 7. Taint: a tool whose contract taints external content flags the run so a
+  // 8. Taint: a tool whose contract taints external content flags the run so a
   //    human approving a later gated action knows the agent has ingested
   //    untrusted web content. Monotonic + idempotent. We taint only when the
   //    tool ACTUALLY returned external content — the taints:true impls return a
@@ -197,7 +211,7 @@ async function checkBudget(
   return null;
 }
 
-/** Steps 6–8: persist the tool_call row + agent.tool_result event, log the
+/** Final steps: persist the tool_call row + agent.tool_result event, log the
  *  Langfuse span, return. Applied to real results AND structured errors — both
  *  are tool_results the model sees, so both belong in the DB record. `approved`
  *  is TRUE only for an approved gated call, NULL otherwise (read tools, errors,
@@ -205,7 +219,7 @@ async function checkBudget(
 async function finish(
   input: ExecuteToolInput,
   startedAt: string,
-  outcome: 'ok' | 'error' | 'denied_not_enabled' | 'denied_budget',
+  outcome: 'ok' | 'error' | 'denied_not_enabled' | 'denied_budget' | 'denied_tenant_disabled',
   risk: string | null,
   content: string,
 ): Promise<ExecuteToolResult> {
@@ -258,5 +272,9 @@ async function finish(
   // The 'error'/'denied_not_enabled'/'denied_budget' outcomes are still
   // tool_results the model reacts to, so map them to the ExecuteToolResult
   // is_error path via 'error' (only 'ok' is a real success).
-  return { toolUseId: input.toolUseId, outcome: outcome === 'ok' ? 'ok' : 'error', content };
+  // 'denied_tenant_disabled' keeps its identity across the boundary so the
+  // workflow can stop the run ('killed') when a whole turn is denied that way.
+  const resultOutcome: ExecuteToolResult['outcome'] =
+    outcome === 'ok' ? 'ok' : outcome === 'denied_tenant_disabled' ? 'denied_tenant_disabled' : 'error';
+  return { toolUseId: input.toolUseId, outcome: resultOutcome, content };
 }

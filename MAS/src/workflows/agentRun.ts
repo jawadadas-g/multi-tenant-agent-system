@@ -56,9 +56,24 @@
  *
  * TERMINAL STATES are honest: `completed` (real final answer), `capped` (hit the
  * pinned max_iterations without one), `failed` (an activity exhausted its
- * retries — recorded + trace finalized, then rethrown).
+ * retries — recorded + trace finalized, then rethrown). Phase 4 adds three:
+ * `budget_exceeded` (the tenant's token ceiling — passed in the input, compared
+ * against the recomputed total callClaude returns — was crossed; the run stops
+ * cleanly BEFORE spending more model calls), `killed` (the platform kill switch
+ * tenants.enabled=false denied every tool in a turn — the executor is the
+ * enforcement point, this workflow just recognises the all-denied turn and
+ * stops), and `cancelled` (POST /runs/:id/cancel — the CancelledFailure is
+ * caught, the run is finalized best-effort inside a nonCancellable scope, and
+ * the cancellation is rethrown so Temporal records the workflow as cancelled).
  */
-import { proxyActivities, setHandler, condition, workflowInfo } from '@temporalio/workflow';
+import {
+  proxyActivities,
+  setHandler,
+  condition,
+  workflowInfo,
+  isCancellation,
+  CancellationScope,
+} from '@temporalio/workflow';
 import type * as activities from '../activities';
 import { approvalSignal, getStateQuery } from './signals';
 import {
@@ -112,6 +127,9 @@ const tool = proxyActivities<Pick<typeof activities, 'executeTool'>>({
 
 export async function agentRun(input: AgentRunInput): Promise<string> {
   const { runId, tenantId, tenantSlug, task, agentName, agentVersionId: pinnedVersionId } = input;
+  // Phase 4: token ceiling resolved from the tenant row at run start. 0 (and
+  // absent, on pre-phase-4 in-flight runs replaying old inputs) = unlimited.
+  const tokenLimit = input.tokenLimit ?? 0;
   const workflowId = workflowInfo().workflowId;
 
   // ---- Workflow state (control ONLY — no conversation history) ----
@@ -169,6 +187,33 @@ export async function agentRun(input: AgentRunInput): Promise<string> {
   const persistStatus = (dbStatus: RunStatus, extra?: Record<string, unknown>) =>
     db.persistEvent({ runId, tenantId, seq: nextSeq(), type: 'status', content: { status: dbStatus, ...(extra ?? {}) } });
 
+  // Resolve every LIVE pending gated proposal as REJECTED with the given
+  // reason. Used by the phase-4 stop paths (budget_exceeded / killed /
+  // cancelled): a run must never end while approvals rows sit 'pending' — a
+  // human would otherwise be invited to decide a proposal that can no longer
+  // execute. Consumes pendingProposals so the getState query reflects it too.
+  const resolvePendingAsRejected = async (reason: string): Promise<void> => {
+    while (pendingProposals.length > 0) {
+      const p = pendingProposals.shift()!;
+      await db.persistApprovalDecision({
+        runId,
+        tenantId,
+        tenantSlug,
+        toolUseId: p.toolUseId,
+        toolName: p.toolName,
+        status: 'rejected',
+        reason,
+      });
+      await db.persistEvent({
+        runId,
+        tenantId,
+        seq: nextSeq(),
+        type: 'approval',
+        content: { tool_use_id: p.toolUseId, tool_name: p.toolName, approved: false, reason },
+      });
+    }
+  };
+
   try {
     // Resolve + PIN the agent version FIRST; everything downstream uses it. The
     // gateway already resolved & echoed a version id, so pin THAT exact one
@@ -207,11 +252,33 @@ export async function agentRun(input: AgentRunInput): Promise<string> {
         agentMessageEventSeq,
       });
 
-      // No tool calls -> the model has produced its final text answer.
+      // No tool calls -> the model has produced its final text answer. Checked
+      // BEFORE the token budget: a turn that already ended the run costs
+      // nothing further, so failing it retroactively as budget_exceeded would
+      // discard a finished answer to save zero future spend.
       if (turn.stopReason !== 'tool_use' || turn.toolUses.length === 0) {
         finalAnswer = turn.text;
         push('final', 'Agent produced its final answer.');
         status = 'completed';
+        break;
+      }
+
+      // TOKEN BUDGET (phase 4): callClaude returns the run's RECOMPUTED total
+      // (summed from idempotent messages.usage rows — retries cannot inflate
+      // it). Over the tenant's ceiling -> stop CLEANLY before executing this
+      // turn's tools or paying for another model call. The proposed tool_uses
+      // are deliberately not run and not gated; the run is over.
+      if (tokenLimit > 0 && turn.runTotalTokens > tokenLimit) {
+        status = 'budget_exceeded';
+        finalAnswer =
+          `Run stopped: the tenant's token budget was exceeded ` +
+          `(${turn.runTotalTokens} tokens used, limit ${tokenLimit}). ` +
+          `Work up to this point is preserved in the run's events and messages.`;
+        push('budget_exceeded', `Token budget exceeded (${turn.runTotalTokens}/${tokenLimit} tokens).`);
+        // Defensive: any proposal still pending (none, in the normal flow —
+        // the gate loop consumes them before the next model call) is resolved
+        // as rejected so no approvals row outlives the run.
+        await resolvePendingAsRejected('budget_exceeded');
         break;
       }
 
@@ -220,6 +287,10 @@ export async function agentRun(input: AgentRunInput): Promise<string> {
       // per-tool_use_id. Every tool_use id gets exactly one tool_result, all
       // returned together in the next (tool_results) user message.
       const toolResults: ToolResultInput[] = [];
+      // Executor outcomes for the calls that actually EXECUTED this turn
+      // (immediate + approved-gated; human rejections are not executions).
+      // If every one of them was denied by the kill switch, the run stops.
+      const executedOutcomes: string[] = [];
       const gated = turn.toolUses.filter((t) => gatedTools.has(t.name));
       const immediate = turn.toolUses.filter((t) => !gatedTools.has(t.name));
 
@@ -255,10 +326,11 @@ export async function agentRun(input: AgentRunInput): Promise<string> {
           gated.push(tu);
           continue;
         }
+        executedOutcomes.push(res.outcome);
         toolResults.push({
           tool_use_id: tu.id,
           content: res.content,
-          ...(res.outcome === 'error' ? { is_error: true } : {}),
+          ...(res.outcome !== 'ok' ? { is_error: true } : {}),
         });
       }
 
@@ -335,10 +407,11 @@ export async function agentRun(input: AgentRunInput): Promise<string> {
               approved: true,
               resultSeq: nextSeq(),
             });
+            executedOutcomes.push(res.outcome);
             toolResults.push({
               tool_use_id: toolUseId,
               content: res.content,
-              ...(res.outcome === 'error' ? { is_error: true } : {}),
+              ...(res.outcome !== 'ok' ? { is_error: true } : {}),
             });
           } else {
             const reason = d.reason ?? 'not specified';
@@ -360,27 +433,83 @@ export async function agentRun(input: AgentRunInput): Promise<string> {
         await persistStatus('running');
       }
 
-      // The canonical tool_results user message closes out this turn.
+      // The canonical tool_results user message closes out this turn (written
+      // even on the killed path below, so the stored conversation stays
+      // well-formed: every tool_use has its tool_result).
       await db.appendToolResultsMessage({ runId, tenantId, seq: nextMsgSeq(), results: toolResults });
+
+      // KILL SWITCH (phase 4): the executor refuses every call while
+      // tenants.enabled=false ('denied_tenant_disabled'). A turn where ALL
+      // executed calls were denied that way means the tenant was switched off
+      // mid-run — stop here instead of feeding denials back to the model and
+      // burning tokens on a run whose every future tool call is also denied.
+      if (executedOutcomes.length > 0 && executedOutcomes.every((o) => o === 'denied_tenant_disabled')) {
+        status = 'killed';
+        finalAnswer =
+          'Run halted by the platform kill switch: this tenant is disabled, so no tools can execute. ' +
+          'Work up to this point is preserved in the run\'s events and messages.';
+        push('killed', 'Tenant disabled — run halted at the tool boundary.');
+        await resolvePendingAsRejected('killed');
+        break;
+      }
     }
 
-    if (finalAnswer === null) {
+    if (status !== 'budget_exceeded' && status !== 'killed' && finalAnswer === null) {
       // Hit the safety cap without a final answer — be honest, don't call it 'completed'.
       finalAnswer = `Reached the ${maxIterations}-iteration safety cap without a final answer.`;
       push('capped', 'Hit the iteration safety cap without a final answer.');
       status = 'capped';
     }
 
-    await db.finalizeTrace({ workflowId, finalAnswer });
+    const terminal =
+      status === 'budget_exceeded' || status === 'killed' || status === 'capped' ? status : 'completed';
+    await db.finalizeTrace({ workflowId, finalAnswer: finalAnswer ?? undefined });
     await db.persistRunEnd({
       runId,
       tenantId,
-      status: status === 'capped' ? 'capped' : 'completed',
-      finalAnswer,
+      status: terminal,
+      finalAnswer: finalAnswer ?? undefined,
       seq: nextSeq(),
     });
-    return finalAnswer;
+    return finalAnswer ?? '';
   } catch (err) {
+    // CANCELLATION (phase 4): POST /runs/:id/cancel cancels this workflow; the
+    // currently-awaited command (an activity, or the approval-gate condition())
+    // throws a CancelledFailure. Finalize BEST-EFFORT inside a nonCancellable
+    // scope — a cancelled workflow cannot schedule new activities outside one —
+    // then RETHROW so Temporal records the workflow as Cancelled (an honest
+    // terminal state, not a swallowed one). Each write is individually guarded:
+    // finalization must never mask the cancellation itself.
+    if (isCancellation(err)) {
+      status = 'cancelled';
+      push('cancelled', 'Run cancelled by request.');
+      await CancellationScope.nonCancellable(async () => {
+        try {
+          // A human must never be left deciding a proposal whose run is gone.
+          await resolvePendingAsRejected('cancelled');
+        } catch {
+          // best-effort
+        }
+        try {
+          await db.finalizeTrace({ workflowId, error: 'Run cancelled by request.' });
+        } catch {
+          // best-effort
+        }
+        try {
+          await db.persistRunEnd({
+            runId,
+            tenantId,
+            status: 'cancelled',
+            finalAnswer: finalAnswer ?? 'Run cancelled by request before a final answer was produced.',
+            seq: nextSeq(),
+          });
+        } catch {
+          // best-effort
+        }
+      });
+      throw err;
+    }
+
     // An activity that exhausted its retries (or any other workflow error) lands
     // here. Record the failure, finalize the trace with the error as output, and
     // rethrow so Temporal marks the run Failed. Both terminal writes are

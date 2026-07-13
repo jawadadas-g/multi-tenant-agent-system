@@ -24,7 +24,7 @@
  * whole durable run.
  */
 import { Langfuse } from 'langfuse';
-import { CONFIG } from '../config';
+import { CONFIG, getModelPricing } from '../config';
 import type {
   ChatMessage,
   ContentBlockLike,
@@ -32,13 +32,9 @@ import type {
   FinalizeTraceInput,
 } from '../shared/types';
 
-// Sonnet 4.6 list price ($/1M tokens), attached to each generation so cost shows
-// in Langfuse even if the self-hosted price table doesn't know this model.
-// Prompt cache: reads bill ~0.1x input, writes (creation) ~1.25x input.
-const INPUT_USD_PER_MTOK = 3.0;
-const OUTPUT_USD_PER_MTOK = 15.0;
-const CACHE_READ_USD_PER_MTOK = 0.3;
-const CACHE_WRITE_USD_PER_MTOK = 3.75;
+// Pricing comes from the single PRICING map in src/config.ts (phase 4) — the
+// same table repos.recomputeRunUsage uses for runs.est_cost_usd, so the trace
+// and the run row can never disagree about what a call cost.
 
 let client: Langfuse | null | undefined;
 function getClient(): Langfuse | null {
@@ -133,12 +129,15 @@ export function logGeneration(args: {
         cache_read_input_tokens: u.cacheReadTokens,
         cache_creation_input_tokens: u.cacheCreationTokens,
       },
-      costDetails: {
-        input: (u.inputTokens / 1_000_000) * INPUT_USD_PER_MTOK,
-        output: (u.outputTokens / 1_000_000) * OUTPUT_USD_PER_MTOK,
-        cache_read_input_tokens: (u.cacheReadTokens / 1_000_000) * CACHE_READ_USD_PER_MTOK,
-        cache_creation_input_tokens: (u.cacheCreationTokens / 1_000_000) * CACHE_WRITE_USD_PER_MTOK,
-      },
+      costDetails: (() => {
+        const p = getModelPricing(args.model);
+        return {
+          input: (u.inputTokens / 1_000_000) * p.inputPerMTok,
+          output: (u.outputTokens / 1_000_000) * p.outputPerMTok,
+          cache_read_input_tokens: (u.cacheReadTokens / 1_000_000) * p.cacheReadPerMTok,
+          cache_creation_input_tokens: (u.cacheCreationTokens / 1_000_000) * p.cacheWritePerMTok,
+        };
+      })(),
     });
   });
 }

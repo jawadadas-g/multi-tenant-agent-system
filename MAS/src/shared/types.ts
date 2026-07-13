@@ -57,12 +57,18 @@ export interface ModelTurn {
  *   - text:     the assistant's joined text — the final answer when there are
  *               no tool_uses (the one piece of content the workflow legitimately
  *               needs, to store as runs.final_answer and return).
- *   - hasText:  whether text is non-empty. */
+ *   - hasText:  whether text is non-empty.
+ *   - runTotalTokens: the RUN's accumulated token total (phase 4), recomputed
+ *               from messages.usage after this turn's write — the workflow
+ *               compares it against the tokenLimit in its input and stops with
+ *               'budget_exceeded' when crossed. A recompute (never an
+ *               accumulate), so activity retries cannot double-count. */
 export interface ModelTurnControl {
   stopReason: string | null;
   toolUses: Array<{ id: string; name: string; input: Record<string, unknown> }>;
   text: string;
   hasText: boolean;
+  runTotalTokens: number;
 }
 
 /** A queued gated-tool proposal awaiting human approval. Generic over tools
@@ -103,7 +109,14 @@ export interface AgentRunState {
     // 'capped'  = hit max_iterations without a final answer (not a clean finish)
     // 'failed'  = an activity exhausted retries; the run threw
     | 'capped'
-    | 'failed';
+    | 'failed'
+    // Phase 4 terminal states:
+    // 'budget_exceeded' = the tenant's token budget was crossed mid-run
+    // 'killed'          = tenants.enabled=false halted the run at a tool boundary
+    // 'cancelled'       = POST /runs/:id/cancel; finalized gracefully
+    | 'budget_exceeded'
+    | 'killed'
+    | 'cancelled';
   iteration: number;
   tenantId: string;
   task: string;
@@ -120,7 +133,11 @@ export interface AgentRunState {
  *  calling_model     — a model call is in flight
  *  running_tool      — a tool is executing
  *  awaiting_approval — blocked on a human decision for a gated tool
- *  completed/capped/failed — terminal (persistRunEnd). */
+ *  completed/capped/failed — terminal (persistRunEnd)
+ *  budget_exceeded   — terminal (phase 4): the tenant token budget was crossed
+ *  killed            — terminal (phase 4): kill switch (tenants.enabled=false)
+ *                      halted the run at its next tool boundary
+ *  cancelled         — terminal (phase 4): POST /runs/:id/cancel */
 export type RunStatus =
   | 'queued'
   | 'running'
@@ -129,7 +146,22 @@ export type RunStatus =
   | 'awaiting_approval'
   | 'completed'
   | 'capped'
-  | 'failed';
+  | 'failed'
+  | 'budget_exceeded'
+  | 'killed'
+  | 'cancelled';
+
+/** Every status a run can END in. Shared by the gateway (stream close +
+ *  cancel eligibility), the retention script (only terminal runs are pruned),
+ *  and the console. */
+export const TERMINAL_RUN_STATUSES: readonly RunStatus[] = [
+  'completed',
+  'capped',
+  'failed',
+  'budget_exceeded',
+  'killed',
+  'cancelled',
+] as const;
 
 /** How a run started (phase 3, `runs.trigger_type`):
  *  api      — a human POST /runs (the only trigger before phase 3)
@@ -168,6 +200,13 @@ export interface AgentRunInput {
    *  version inserted between the gateway's resolve and the workflow's start
    *  would otherwise let the pinned run diverge from the echoed response. */
   agentVersionId: string;
+  /** Phase 4: the run's token ceiling, resolved at run start from the tenant
+   *  row (tenants.daily_token_limit). After each model call the workflow
+   *  compares the run's recomputed total against it and stops cleanly with
+   *  terminal status 'budget_exceeded' when crossed. 0 = unlimited (and absent
+   *  on pre-phase-4 in-flight runs, which replay with the same no-limit
+   *  behaviour they started with). */
+  tokenLimit?: number;
 }
 
 /**
@@ -262,8 +301,12 @@ export interface CallClaudeInput {
  *  error — structured error (unknown tool / invalid input / not enabled) to
  *          feed back to the model as a tool_result, NOT a crash
  *  gated — the tool is approval-gated and was called without approval; the
- *          workflow must route it through the approval gate */
-export type ToolOutcome = 'ok' | 'error' | 'gated';
+ *          workflow must route it through the approval gate
+ *  denied_tenant_disabled — the platform KILL SWITCH (tenants.enabled=false)
+ *          refused the call before execution (phase 4). Distinguished from
+ *          'error' so the workflow can stop the run with terminal status
+ *          'killed' when a whole turn is denied this way. */
+export type ToolOutcome = 'ok' | 'error' | 'gated' | 'denied_tenant_disabled';
 
 export interface ExecuteToolInput {
   workflowId: string;
@@ -323,7 +366,7 @@ export interface PersistEventInput {
 export interface PersistRunEndInput {
   runId: string;
   tenantId: string;
-  status: Extract<RunStatus, 'completed' | 'capped' | 'failed'>;
+  status: Extract<RunStatus, 'completed' | 'capped' | 'failed' | 'budget_exceeded' | 'killed' | 'cancelled'>;
   finalAnswer?: string;
   error?: string;
   /** Seq for the terminal status event row. */
@@ -348,14 +391,20 @@ export interface CreateScheduledRunInput {
 }
 
 /** What createScheduledRun returns to the scheduledRun workflow. When `skipped`
- *  is true the fire was intentionally not started (the tenant is disabled — the
- *  platform kill switch) and NO run row was created; the wrapper returns without
- *  executing the child. Otherwise `agentVersionId` is the resolved version id to
- *  pin the child agentRun to (same race-closing pattern as the gateway passing
- *  agentVersionId into the workflow input). */
+ *  is true the fire was intentionally not started and NO run row was created —
+ *  either the tenant is disabled (the platform kill switch) or it is at its
+ *  daily run limit (phase 4; audited as 'schedule.fire_skipped_budget') — and
+ *  the wrapper returns without executing the child; `skipReason` says which.
+ *  Otherwise `agentVersionId` is the resolved version id to pin the child
+ *  agentRun to (same race-closing pattern as the gateway passing agentVersionId
+ *  into the workflow input) and `tokenLimit` is the tenant's token ceiling for
+ *  the child's workflow input. */
 export interface CreateScheduledRunResult {
   skipped: boolean;
+  skipReason?: 'tenant_disabled' | 'run_limit_exceeded';
   agentVersionId: string | null;
+  /** Phase 4: tenants.daily_token_limit, passed into the child agentRun. */
+  tokenLimit?: number;
 }
 
 // ---- Message persistence payloads (phase 1) ----

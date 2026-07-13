@@ -27,10 +27,16 @@ import { CONFIG } from '../config';
 import * as repos from '../db/repos';
 import { TOOL_CONTRACTS } from '../tools/contracts';
 import { approvalSignal } from '../workflows/signals';
-import type { AgentVersionResolved, RunTriggerType } from '../shared/types';
+import { assertMasterKeyConfigured } from '../crypto/secrets';
+import { TERMINAL_RUN_STATUSES, type AgentVersionResolved, type RunTriggerType } from '../shared/types';
+
+// Fail FAST on a missing/malformed MAS_MASTER_KEY (phase 4): the gateway
+// encrypts webhook secrets on registration and decrypts them on ingest, so it
+// must not come up without the key.
+assertMasterKeyConfigured();
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
-const TERMINAL_STATUSES = new Set(['completed', 'capped', 'failed']);
+const TERMINAL_STATUSES = new Set<string>(TERMINAL_RUN_STATUSES);
 // The console single-page app (served at GET /console). Read per request so
 // editing it needs no gateway restart. Resolved from the package root (npm run
 // gateway runs with cwd = MAS/).
@@ -40,6 +46,10 @@ interface AuthedTenant {
   id: string;
   slug: string;
   name: string;
+  /** Phase 4 budgets, carried from the auth lookup so run-start checks need no
+   *  second tenant read. */
+  dailyRunLimit: number;
+  dailyTokenLimit: number;
 }
 
 declare module 'fastify' {
@@ -81,7 +91,13 @@ async function authenticate(req: FastifyRequest, reply: FastifyReply): Promise<v
     await reply.code(401).send({ error: 'unauthorized' });
     return;
   }
-  req.tenant = { id: tenant.id, slug: tenant.slug, name: tenant.name };
+  req.tenant = {
+    id: tenant.id,
+    slug: tenant.slug,
+    name: tenant.name,
+    dailyRunLimit: tenant.daily_run_limit,
+    dailyTokenLimit: tenant.daily_token_limit,
+  };
 }
 
 const app = Fastify({ logger: true });
@@ -98,7 +114,7 @@ const app = Fastify({ logger: true });
 // workflow, so the gateway is not in that loop.)
 type StartRunOutcome =
   | { ok: true; runId: string; workflowId: string; version: AgentVersionResolved }
-  | { ok: false; error: 'unknown_agent' | 'workflow_start_failed' };
+  | { ok: false; error: 'unknown_agent' | 'workflow_start_failed' | 'run_limit_exceeded' };
 
 async function startRun(opts: {
   tenant: AuthedTenant;
@@ -111,6 +127,16 @@ async function startRun(opts: {
   actor: string;
   log: FastifyRequest['log'];
 }): Promise<StartRunOutcome> {
+  // DAILY RUN LIMIT (phase 4): counted from the DB (created_at >= start of the
+  // UTC day), checked BEFORE anything is created. Both HTTP trigger paths
+  // (POST /runs, webhook ingest) share this helper, so neither can drift; a
+  // schedule fire does the equivalent inside createScheduledRun. The
+  // check-then-insert is not atomic — a soft limit against runaway volume, not
+  // billing-grade metering (see README).
+  if ((await repos.countRunsToday(opts.tenant.id)) >= opts.tenant.dailyRunLimit) {
+    return { ok: false, error: 'run_limit_exceeded' };
+  }
+
   // Unknown agent -> caller-facing error before any run is created; the
   // resolved version is echoed back and (authoritatively) re-pinned by the
   // workflow at start.
@@ -151,7 +177,9 @@ async function startRun(opts: {
       taskQueue: CONFIG.taskQueue,
       workflowId,
       // Pass the resolved agentVersionId so the workflow pins the SAME version
-      // this response echoes (closes the resolve-then-start version race).
+      // this response echoes (closes the resolve-then-start version race), and
+      // the tenant's token ceiling (phase 4) so the workflow can stop the run
+      // with 'budget_exceeded' when its recomputed total crosses it.
       args: [
         {
           runId,
@@ -160,6 +188,7 @@ async function startRun(opts: {
           task: opts.task,
           agentName: opts.agentName,
           agentVersionId: version.agentVersionId,
+          tokenLimit: opts.tenant.dailyTokenLimit,
         },
       ],
     });
@@ -199,6 +228,12 @@ app.post('/runs', { preHandler: authenticate }, async (req, reply) => {
       return reply
         .code(400)
         .send({ error: 'unknown_agent', detail: `No agent named "${agentName}" is available to this tenant.` });
+    }
+    if (started.error === 'run_limit_exceeded') {
+      return reply.code(429).send({
+        error: 'run_limit_exceeded',
+        detail: `This tenant has reached its daily run limit (${tenant.dailyRunLimit} runs/day, UTC). Try again tomorrow or ask the platform operator to raise the limit.`,
+      });
     }
     return reply.code(502).send({ error: 'workflow_start_failed' });
   }
@@ -260,6 +295,13 @@ app.get('/runs/:id', { preHandler: authenticate }, async (req, reply) => {
     tainted: run.tainted,
     trigger_type: run.trigger_type,
     trigger_ref: run.trigger_ref,
+    // Phase 4 usage totals (recomputed from messages.usage after every model
+    // call — live mid-run, final at terminal).
+    tokens_in: run.tokens_in,
+    tokens_out: run.tokens_out,
+    cache_read_tokens: run.cache_read_tokens,
+    model_calls: run.model_calls,
+    est_cost_usd: run.est_cost_usd,
     final_answer: run.final_answer,
     pending_approvals: pending.map((p) => ({
       tool_use_id: p.tool_use_id,
@@ -341,6 +383,50 @@ function decisionHandler(approved: boolean) {
 }
 app.post('/runs/:id/approve', { preHandler: authenticate }, decisionHandler(true));
 app.post('/runs/:id/reject', { preHandler: authenticate }, decisionHandler(false));
+
+// ---- POST /runs/:id/cancel — cancel an in-flight run (phase 4) ----
+// Tenant-checked FIRST (another tenant's run id 404s indistinguishably from a
+// nonexistent one), then Temporal cancellation. The workflow handles it
+// GRACEFULLY (agentRun catches the CancelledFailure, resolves pending
+// approvals as rejected 'cancelled', persists terminal status 'cancelled',
+// finalizes the trace, then rethrows) — so this endpoint only REQUESTS the
+// cancel; the status flips when the workflow finalizes, within one boundary.
+app.post('/runs/:id/cancel', { preHandler: authenticate }, async (req, reply) => {
+  const tenant = req.tenant!;
+  const { id } = req.params as { id: string };
+  if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+
+  const run = await repos.getRun(tenant.id, id);
+  if (!run) return reply.code(404).send({ error: 'not_found' });
+  if (TERMINAL_STATUSES.has(run.status)) {
+    return reply.code(409).send({ error: 'not_cancellable', status: run.status });
+  }
+
+  try {
+    const client = await getTemporal();
+    await client.workflow.getHandle(run.workflow_id).cancel();
+  } catch (err) {
+    if (err instanceof WorkflowNotFoundError) {
+      // The workflow already closed; the run row will catch up (or a 'queued'
+      // row whose start failed has nothing to cancel).
+      req.log.warn({ err }, 'cancel target workflow not found');
+      return reply.code(409).send({ error: 'not_cancellable', status: run.status });
+    }
+    req.log.error({ err }, 'workflow cancel failed');
+    return reply.code(502).send({ error: 'cancel_failed' });
+  }
+
+  await repos.appendAudit(tenant.id, {
+    actor: `tenant:${tenant.slug}`,
+    action: 'run.cancel_requested',
+    resourceType: 'run',
+    resourceId: run.id,
+    // A cancel can legitimately be requested more than once — key each request.
+    dedupeKey: `${run.id}:run.cancel_requested:${Date.now()}`,
+  });
+
+  return { ok: true, run_id: run.id, status: 'cancelling' };
+});
 
 // ============================================================================
 // CONSOLE API — powers the local testing UI (src served at /console). Same
@@ -510,6 +596,11 @@ app.get('/runs/:id/stream', { preHandler: authenticate }, async (req, reply) => 
           agent_name: run.agent_name,
           agent_version_id: run.agent_version_id,
           task: run.task,
+          tokens_in: run.tokens_in,
+          tokens_out: run.tokens_out,
+          cache_read_tokens: run.cache_read_tokens,
+          model_calls: run.model_calls,
+          est_cost_usd: run.est_cost_usd,
         },
         events: events.map((e) => ({ seq: e.seq, type: e.type, content: e.content, created_at: e.created_at })),
         pending_approvals: pending.map((p) => ({
@@ -568,8 +659,10 @@ function verifyWebhookSignature(header: unknown, rawBody: Buffer, secret: string
 
 // ---- POST /webhooks — register an inbound webhook source (tenant-key auth) ----
 // The secret is generated SERVER-SIDE (32 random bytes, hex) and returned
-// exactly ONCE in this response; no read path ever returns it again (see the
-// migration's secret-at-rest note — plaintext until the phase-4 vault).
+// exactly ONCE in this response; no read path ever returns it again. At rest
+// it is ENCRYPTED (phase 4): repos.createWebhookSource runs it through
+// AES-256-GCM under MAS_MASTER_KEY before the insert, and only the ingest
+// verify path (repos.getWebhookSourceForIngest) ever decrypts it.
 app.post('/webhooks', { preHandler: authenticate }, async (req, reply) => {
   const tenant = req.tenant!;
   const body = (req.body ?? {}) as { slug?: unknown; agent_name?: unknown; description?: unknown };
@@ -789,7 +882,13 @@ app.register(async (ingest) => {
     let started: StartRunOutcome;
     try {
       started = await startRun({
-        tenant: { id: tenant.id, slug: tenant.slug, name: tenant.name },
+        tenant: {
+          id: tenant.id,
+          slug: tenant.slug,
+          name: tenant.name,
+          dailyRunLimit: tenant.daily_run_limit,
+          dailyTokenLimit: tenant.daily_token_limit,
+        },
         agentName: source.agent_name,
         task,
         triggerType: 'webhook',
@@ -805,10 +904,17 @@ app.register(async (ingest) => {
       return reply.code(502).send({ error: 'workflow_start_failed' });
     }
     if (!started.ok) {
+      // Settling back to 'rejected' keeps the key reclaimable — a delivery
+      // refused for budget (or a vanished agent) must not burn its key.
       await repos.updateWebhookDelivery(tenant.id, delivery.id, { status: 'rejected', reason: started.error });
       if (started.error === 'unknown_agent') {
         // The registered agent no longer resolves (deleted since registration).
         return reply.code(400).send({ error: 'unknown_agent' });
+      }
+      if (started.error === 'run_limit_exceeded') {
+        // Same 429 as POST /runs (phase 4): the sender should back off and
+        // redeliver after the UTC day rolls over (the same key will reclaim).
+        return reply.code(429).send({ error: 'run_limit_exceeded' });
       }
       return reply.code(502).send({ error: 'workflow_start_failed' });
     }

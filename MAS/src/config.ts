@@ -50,3 +50,35 @@ export const CONFIG = {
 
 export const TASK_QUEUE = CONFIG.taskQueue;
 export const TEMPORAL_ADDRESS = CONFIG.temporalAddress;
+
+// ---- Model pricing (phase 4 cost tracking) ----
+// USD per 1M tokens, per category. Consumed by repos.recomputeRunUsage (the
+// runs.est_cost_usd recompute) and by the Langfuse generation costDetails, so
+// there is exactly ONE price table. UPDATE THIS MAP WHEN PRICING CHANGES or
+// when a new model is put into service; unknown models fall back to
+// DEFAULT_PRICING (Sonnet-tier list prices) rather than pricing at zero.
+// Prompt cache: reads bill ~0.1x input, writes (creation) ~1.25x input.
+export interface ModelPricing {
+  inputPerMTok: number;
+  outputPerMTok: number;
+  cacheReadPerMTok: number;
+  cacheWritePerMTok: number;
+}
+
+export const DEFAULT_PRICING: ModelPricing = {
+  inputPerMTok: 3.0,
+  outputPerMTok: 15.0,
+  cacheReadPerMTok: 0.3,
+  cacheWritePerMTok: 3.75,
+};
+
+export const PRICING: Record<string, ModelPricing> = {
+  'claude-sonnet-4-6': DEFAULT_PRICING,
+  'claude-sonnet-4-5': DEFAULT_PRICING,
+  'claude-haiku-4-5': { inputPerMTok: 1.0, outputPerMTok: 5.0, cacheReadPerMTok: 0.1, cacheWritePerMTok: 1.25 },
+  'claude-opus-4-6': { inputPerMTok: 15.0, outputPerMTok: 75.0, cacheReadPerMTok: 1.5, cacheWritePerMTok: 18.75 },
+};
+
+export function getModelPricing(model: string): ModelPricing {
+  return PRICING[model] ?? DEFAULT_PRICING;
+}

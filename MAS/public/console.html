@@ -172,6 +172,8 @@
   .status.live .dot { background: var(--accent); animation: pulse 1.3s ease-in-out infinite; }
   .status.completed .dot { background: var(--ok); }
   .status.failed .dot, .status.capped .dot { background: var(--error); }
+  /* phase-4 terminal states: budget/kill/cancel all read as "stopped, not ok" */
+  .status.budget_exceeded .dot, .status.killed .dot, .status.cancelled .dot { background: var(--error); }
   .status.awaiting_approval .dot { background: var(--accent); animation: pulse 1.3s ease-in-out infinite; }
   @keyframes pulse { 0%,100% { opacity: 1; transform: scale(1);} 50% { opacity: .35; transform: scale(.8);} }
 
@@ -627,7 +629,7 @@ function renderEvent(e) {
   }
   if (e.type === 'status') {
     const st = c.status || '';
-    if (['awaiting_approval','completed','capped','failed'].includes(st)) return row('status', st.replace('_',' '), '');
+    if (['awaiting_approval','completed','capped','failed','budget_exceeded','killed','cancelled'].includes(st)) return row('status', st.replace(/_/g,' '), '');
     return '';
   }
   return '';
@@ -662,7 +664,8 @@ function ioBlock(text, collapsible) {
 function renderLive(note) {
   const run = RUN.run || { status: 'queued', tainted: false };
   const evs = [...RUN.events.values()].sort((a, b) => a.seq - b.seq);
-  const live = !RUN.ended && !['completed','capped','failed'].includes(run.status);
+  const TERMINAL = ['completed','capped','failed','budget_exceeded','killed','cancelled'];
+  const live = !RUN.ended && !TERMINAL.includes(run.status);
   const statusCls = live ? 'live' : run.status;
 
   let html = '<div class="panel">';
@@ -671,6 +674,15 @@ function renderLive(note) {
   html += '<span class="eyebrow">agent · ' + esc(run.agent_name || '') + '</span>';
   if (run.trigger_type) html += '<span class="badge trig-' + esc(run.trigger_type) + '">' + esc(run.trigger_type) + '</span>';
   if (run.tainted) html += '<span class="badge taint">tainted</span>';
+  // Usage readout (phase 4): tokens + estimated cost, live as the run works.
+  if (run.model_calls > 0) {
+    const tok = (run.tokens_in || 0) + (run.tokens_out || 0) + (run.cache_read_tokens || 0);
+    html += '<span class="badge">' + esc(tok.toLocaleString()) + ' tok · $' + esc(Number(run.est_cost_usd || 0).toFixed(4)) + '</span>';
+  }
+  // Cancel (phase 4): only meaningful while the run can still do work.
+  if (live && run.status !== 'queued') {
+    html += '<button class="btn danger" style="padding:4px 12px;font-size:12px;margin-left:auto" id="run-cancel">Cancel run</button>';
+  }
   if (note) html += '<span style="color:var(--error);font-size:12px">' + esc(note) + '</span>';
   html += '</div>';
 
@@ -721,6 +733,14 @@ function renderLive(note) {
   const el = document.getElementById('run-live'); el.innerHTML = html;
   el.querySelectorAll('[data-approve]').forEach(b => b.onclick = () => decide(b.getAttribute('data-approve'), true));
   el.querySelectorAll('[data-reject]').forEach(b => b.onclick = () => decide(b.getAttribute('data-reject'), false));
+  const cancelBtn = document.getElementById('run-cancel');
+  if (cancelBtn) cancelBtn.onclick = cancelRun;
+}
+async function cancelRun() {
+  const btn = document.getElementById('run-cancel'); if (btn) btn.disabled = true;
+  const r = await api('POST', '/runs/' + RUN.id + '/cancel');
+  if (r.status === 200) toast('Cancel requested — the run will finalize as cancelled.');
+  else toast((r.json && r.json.error) || 'Could not cancel the run.', true);
 }
 async function decide(toolUseId, approved) {
   const reasonEl = document.querySelector('[data-reason="' + CSS.escape(toolUseId) + '"]');
@@ -864,11 +884,12 @@ async function loadRuns() {
   el.innerHTML = runs.map(run => (
     '<div class="listrow clickable" data-run="' + esc(run.id) + '">' +
     '<div><div class="title">' + esc((run.task || '').slice(0, 90)) + ((run.task || '').length > 90 ? '…' : '') + '</div>' +
-    '<div class="sub">' + esc(run.agent_name || '') + ' · ' + esc(run.id.slice(0, 8)) + '</div></div>' +
+    '<div class="sub">' + esc(run.agent_name || '') + ' · ' + esc(run.id.slice(0, 8)) +
+    (run.model_calls > 0 ? ' · $' + esc(Number(run.est_cost_usd || 0).toFixed(4)) : '') + '</div></div>' +
     '<div class="rt">' +
     '<span class="badge trig-' + esc(run.trigger_type || 'api') + '">' + esc(run.trigger_type || 'api') + '</span>' +
     (run.tainted ? '<span class="badge taint">tainted</span>' : '') +
-    '<span class="badge ' + (['completed'].includes(run.status) ? 'ok' : ['failed','capped'].includes(run.status) ? 'error' : '') + '">' + esc(run.status) + '</span></div></div>'
+    '<span class="badge ' + (['completed'].includes(run.status) ? 'ok' : ['failed','capped','budget_exceeded','killed','cancelled'].includes(run.status) ? 'error' : '') + '">' + esc(run.status) + '</span></div></div>'
   )).join('');
   el.querySelectorAll('[data-run]').forEach(rw => rw.onclick = () => openRun(rw.getAttribute('data-run')));
 }
