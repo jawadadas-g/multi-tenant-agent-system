@@ -21,12 +21,13 @@ import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Connection, Client } from '@temporalio/client';
+import { Connection, Client, ScheduleOverlapPolicy, ScheduleNotFoundError } from '@temporalio/client';
 import { WorkflowNotFoundError } from '@temporalio/common';
 import { CONFIG } from '../config';
 import * as repos from '../db/repos';
 import { TOOL_CONTRACTS } from '../tools/contracts';
 import { approvalSignal } from '../workflows/signals';
+import type { AgentVersionResolved, RunTriggerType } from '../shared/types';
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 const TERMINAL_STATUSES = new Set(['completed', 'capped', 'failed']);
@@ -85,6 +86,93 @@ async function authenticate(req: FastifyRequest, reply: FastifyReply): Promise<v
 
 const app = Fastify({ logger: true });
 
+// ---- startRun — the shared run-start pipeline for every gateway trigger ----
+// Used by POST /runs (trigger 'api') AND the webhook ingest route (trigger
+// 'webhook') so the two paths cannot drift: resolve the agent to its latest
+// version (tenant-private first, then platform-global), create the run row
+// (status 'queued', stamped with its trigger provenance), append the
+// run.created audit entry, then start the agentRun workflow. The run exists in
+// Postgres before it exists in Temporal, and a failed workflow start never
+// leaves a zombie 'queued' row. (Schedule fires reach the same repos path via
+// the createScheduledRun activity — a Temporal Schedule starts its own
+// workflow, so the gateway is not in that loop.)
+type StartRunOutcome =
+  | { ok: true; runId: string; workflowId: string; version: AgentVersionResolved }
+  | { ok: false; error: 'unknown_agent' | 'workflow_start_failed' };
+
+async function startRun(opts: {
+  tenant: AuthedTenant;
+  agentName: string;
+  task: string;
+  triggerType: Extract<RunTriggerType, 'api' | 'webhook'>;
+  triggerRef?: string;
+  /** Audit principal: 'tenant:<slug>' for API runs, 'webhook:<sourceSlug>' for
+   *  webhook deliveries. */
+  actor: string;
+  log: FastifyRequest['log'];
+}): Promise<StartRunOutcome> {
+  // Unknown agent -> caller-facing error before any run is created; the
+  // resolved version is echoed back and (authoritatively) re-pinned by the
+  // workflow at start.
+  const version = await repos.resolveAgentLatestVersion(opts.tenant.id, opts.agentName);
+  if (!version) return { ok: false, error: 'unknown_agent' };
+
+  const runId = crypto.randomUUID();
+  const workflowId = `run-${runId}`;
+
+  // Run row first (status 'queued'), workflow second: run state lives in
+  // Postgres from the moment the run exists, not only in Temporal.
+  await repos.insertRun(opts.tenant.id, {
+    id: runId,
+    workflowId,
+    agentName: opts.agentName,
+    task: opts.task,
+    status: 'queued',
+    triggerType: opts.triggerType,
+    triggerRef: opts.triggerRef ?? null,
+  });
+  await repos.appendAudit(opts.tenant.id, {
+    actor: opts.actor,
+    action: 'run.created',
+    resourceType: 'run',
+    resourceId: runId,
+    detail: {
+      agent_name: opts.agentName,
+      agent_version: version.version,
+      trigger_type: opts.triggerType,
+      ...(opts.triggerRef ? { trigger_ref: opts.triggerRef } : {}),
+    },
+    dedupeKey: `${runId}:run.created`,
+  });
+
+  try {
+    const client = await getTemporal();
+    await client.workflow.start('agentRun', {
+      taskQueue: CONFIG.taskQueue,
+      workflowId,
+      // Pass the resolved agentVersionId so the workflow pins the SAME version
+      // this response echoes (closes the resolve-then-start version race).
+      args: [
+        {
+          runId,
+          tenantId: opts.tenant.id,
+          tenantSlug: opts.tenant.slug,
+          task: opts.task,
+          agentName: opts.agentName,
+          agentVersionId: version.agentVersionId,
+        },
+      ],
+    });
+  } catch (err) {
+    // Don't leave a zombie 'queued' row if Temporal is down.
+    opts.log.error({ err }, 'workflow start failed');
+    await repos.setRunEnd(opts.tenant.id, runId, { status: 'failed' }).catch(() => undefined);
+    return { ok: false, error: 'workflow_start_failed' };
+  }
+
+  return { ok: true, runId, workflowId, version };
+}
+
 // ---- POST /runs — resolve the agent, create a run, start its workflow ----
 app.post('/runs', { preHandler: authenticate }, async (req, reply) => {
   const tenant = req.tenant!;
@@ -98,55 +186,32 @@ app.post('/runs', { preHandler: authenticate }, async (req, reply) => {
       ? body.agent_name.trim()
       : CONFIG.defaultAgentName;
 
-  // Resolve the agent to its latest version (tenant-private first, then
-  // platform-global). Unknown agent -> 400 before any run is created; the
-  // resolved version is echoed back and (authoritatively) re-pinned by the
-  // workflow at start.
-  const version = await repos.resolveAgentLatestVersion(tenant.id, agentName);
-  if (!version) {
-    return reply
-      .code(400)
-      .send({ error: 'unknown_agent', detail: `No agent named "${agentName}" is available to this tenant.` });
-  }
-
-  const runId = crypto.randomUUID();
-  const workflowId = `run-${runId}`;
-
-  // Run row first (status 'queued'), workflow second: run state lives in
-  // Postgres from the moment the run exists, not only in Temporal.
-  await repos.insertRun(tenant.id, { id: runId, workflowId, agentName, task, status: 'queued' });
-  await repos.appendAudit(tenant.id, {
+  const started = await startRun({
+    tenant,
+    agentName,
+    task,
+    triggerType: 'api',
     actor: `tenant:${tenant.slug}`,
-    action: 'run.created',
-    resourceType: 'run',
-    resourceId: runId,
-    detail: { agent_name: agentName, agent_version: version.version },
-    dedupeKey: `${runId}:run.created`,
+    log: req.log,
   });
-
-  try {
-    const client = await getTemporal();
-    await client.workflow.start('agentRun', {
-      taskQueue: CONFIG.taskQueue,
-      workflowId,
-      // Pass the resolved agentVersionId so the workflow pins the SAME version
-      // this response echoes (closes the resolve-then-start version race).
-      args: [
-        { runId, tenantId: tenant.id, tenantSlug: tenant.slug, task, agentName, agentVersionId: version.agentVersionId },
-      ],
-    });
-  } catch (err) {
-    // Don't leave a zombie 'queued' row if Temporal is down.
-    req.log.error({ err }, 'workflow start failed');
-    await repos.setRunEnd(tenant.id, runId, { status: 'failed' }).catch(() => undefined);
+  if (!started.ok) {
+    if (started.error === 'unknown_agent') {
+      return reply
+        .code(400)
+        .send({ error: 'unknown_agent', detail: `No agent named "${agentName}" is available to this tenant.` });
+    }
     return reply.code(502).send({ error: 'workflow_start_failed' });
   }
 
   return reply.code(201).send({
-    run_id: runId,
-    workflow_id: workflowId,
+    run_id: started.runId,
+    workflow_id: started.workflowId,
     agent_name: agentName,
-    agent_version: { id: version.agentVersionId, version: version.version, model: version.model },
+    agent_version: {
+      id: started.version.agentVersionId,
+      version: started.version.version,
+      model: started.version.model,
+    },
   });
 });
 
@@ -193,6 +258,8 @@ app.get('/runs/:id', { preHandler: authenticate }, async (req, reply) => {
     task: run.task,
     status: run.status,
     tainted: run.tainted,
+    trigger_type: run.trigger_type,
+    trigger_ref: run.trigger_ref,
     final_answer: run.final_answer,
     pending_approvals: pending.map((p) => ({
       tool_use_id: p.tool_use_id,
@@ -438,6 +505,7 @@ app.get('/runs/:id/stream', { preHandler: authenticate }, async (req, reply) => 
         run: {
           status: run.status,
           tainted: run.tainted,
+          trigger_type: run.trigger_type,
           final_answer: run.final_answer,
           agent_name: run.agent_name,
           agent_version_id: run.agent_version_id,
@@ -468,6 +536,495 @@ app.get('/runs/:id/stream', { preHandler: authenticate }, async (req, reply) => 
     if (!closed) reply.raw.end();
   }
 });
+
+// ============================================================================
+// TRIGGERS (phase 3) — the two non-human ways a run can start.
+//   Webhooks : an external system POSTs to /hooks/:tenantSlug/:sourceSlug,
+//              authenticated by a per-source HMAC over the RAW body (no tenant
+//              key ever leaves the tenant). Management endpoints below use the
+//              normal tenant-key auth.
+//   Schedules: cron agents, executed as Temporal Schedules whose action starts
+//              the thin scheduledRun wrapper workflow (overlap policy SKIP).
+// ============================================================================
+
+const WEBHOOK_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const WEBHOOK_BODY_LIMIT = 256 * 1024; // 256KB cap for the ingest route
+
+/** Constant-time check of X-MAS-Signature ('sha256=' + hex HMAC-SHA256 of the
+ *  exact raw request bytes under the source's secret). Anything malformed —
+ *  missing header, wrong prefix, wrong length, non-hex — is invalid WITHOUT a
+ *  comparison; a well-formed signature is compared with timingSafeEqual on
+ *  equal-length buffers so the comparison itself leaks nothing. */
+function verifyWebhookSignature(header: unknown, rawBody: Buffer, secret: string): boolean {
+  if (typeof header !== 'string') return false;
+  const prefix = 'sha256=';
+  if (!header.startsWith(prefix)) return false;
+  const hex = header.slice(prefix.length).trim();
+  if (!/^[0-9a-f]{64}$/i.test(hex)) return false; // HMAC-SHA256 is exactly 32 bytes
+  const expected = crypto.createHmac('sha256', secret).update(rawBody).digest();
+  const provided = Buffer.from(hex, 'hex');
+  return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+}
+
+// ---- POST /webhooks — register an inbound webhook source (tenant-key auth) ----
+// The secret is generated SERVER-SIDE (32 random bytes, hex) and returned
+// exactly ONCE in this response; no read path ever returns it again (see the
+// migration's secret-at-rest note — plaintext until the phase-4 vault).
+app.post('/webhooks', { preHandler: authenticate }, async (req, reply) => {
+  const tenant = req.tenant!;
+  const body = (req.body ?? {}) as { slug?: unknown; agent_name?: unknown; description?: unknown };
+
+  const slug = typeof body.slug === 'string' ? body.slug.trim().toLowerCase() : '';
+  if (!WEBHOOK_SLUG_RE.test(slug)) {
+    return reply.code(400).send({
+      error: 'invalid_slug',
+      detail: 'slug must be 1-64 chars of lowercase letters, digits, and dashes (starting alphanumeric).',
+    });
+  }
+  const agentName = typeof body.agent_name === 'string' ? body.agent_name.trim() : '';
+  if (!agentName) {
+    return reply.code(400).send({ error: 'agent_name_required', detail: 'Provide the agent this webhook triggers.' });
+  }
+  // Same visibility resolution as POST /runs: the agent must exist for THIS
+  // tenant (private first, then global) before the source is registered.
+  const version = await repos.resolveAgentLatestVersion(tenant.id, agentName);
+  if (!version) {
+    return reply
+      .code(400)
+      .send({ error: 'unknown_agent', detail: `No agent named "${agentName}" is available to this tenant.` });
+  }
+
+  const secret = crypto.randomBytes(32).toString('hex');
+  const source = await repos.createWebhookSource(tenant.id, {
+    slug,
+    description: typeof body.description === 'string' && body.description.trim() ? body.description.trim() : null,
+    agentName,
+    secret,
+  });
+  if (!source) {
+    return reply.code(409).send({ error: 'slug_taken', detail: `A webhook source named "${slug}" already exists.` });
+  }
+
+  await repos.appendAudit(tenant.id, {
+    actor: `tenant:${tenant.slug}`,
+    action: 'webhook.created',
+    resourceType: 'webhook_source',
+    resourceId: source.id,
+    detail: { slug, agent_name: agentName },
+    dedupeKey: `${source.id}:webhook.created`,
+  });
+
+  return reply.code(201).send({
+    id: source.id,
+    slug: source.slug,
+    agent_name: source.agent_name,
+    description: source.description,
+    enabled: source.enabled,
+    url_path: `/hooks/${tenant.slug}/${source.slug}`,
+    secret,
+    warning: 'Store this secret now — it will NOT be shown again.',
+  });
+});
+
+// ---- GET /webhooks — the tenant's webhook sources (never includes secrets) ----
+app.get('/webhooks', { preHandler: authenticate }, async (req) => ({
+  webhooks: (await repos.listWebhookSources(req.tenant!.id)).map((s) => ({
+    ...s,
+    url_path: `/hooks/${req.tenant!.slug}/${s.slug}`,
+  })),
+}));
+
+// ---- DELETE /webhooks/:id — disable a source (deliveries then 404) ----
+app.delete('/webhooks/:id', { preHandler: authenticate }, async (req, reply) => {
+  const tenant = req.tenant!;
+  const { id } = req.params as { id: string };
+  if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+  // Tenant-scoped: another tenant's source id 404s indistinguishably.
+  const disabled = await repos.disableWebhookSource(tenant.id, id);
+  if (!disabled) return reply.code(404).send({ error: 'not_found' });
+  await repos.appendAudit(tenant.id, {
+    actor: `tenant:${tenant.slug}`,
+    action: 'webhook.disabled',
+    resourceType: 'webhook_source',
+    resourceId: id,
+    dedupeKey: `${id}:webhook.disabled:${Date.now()}`,
+  });
+  return { ok: true, id, enabled: false };
+});
+
+// ---- POST /hooks/:tenantSlug/:sourceSlug — the INGEST route (HMAC auth) ----
+// Registered inside its own plugin scope so the content-type parsers below are
+// ENCAPSULATED: within this scope every body parses to its raw Buffer (the
+// HMAC must cover the exact received bytes — re-serialized JSON would break
+// signatures over bodies with unusual spacing/key order), while the rest of
+// the gateway keeps Fastify's normal JSON parsing. JSON is parsed manually
+// AFTER the signature verifies.
+app.register(async (ingest) => {
+  const asRawBuffer = (
+    _req: FastifyRequest,
+    body: Buffer,
+    done: (err: Error | null, body?: Buffer) => void,
+  ): void => done(null, body);
+  // Override EACH built-in parser that would otherwise stringify the body in
+  // this scope (Fastify ships application/json AND text/plain string parsers,
+  // and an exact content-type match beats the '*' catch-all). Without the
+  // text/plain override a sender that posts JSON as text/plain (e.g. AWS SNS)
+  // would arrive as a STRING, the HMAC would be computed over an empty buffer,
+  // and a correctly-signed delivery would be rejected 401. The '*' catch-all
+  // covers everything else (application/xml, octet-stream, unknown types).
+  ingest.addContentTypeParser('application/json', { parseAs: 'buffer', bodyLimit: WEBHOOK_BODY_LIMIT }, asRawBuffer);
+  ingest.addContentTypeParser('text/plain', { parseAs: 'buffer', bodyLimit: WEBHOOK_BODY_LIMIT }, asRawBuffer);
+  ingest.addContentTypeParser('*', { parseAs: 'buffer', bodyLimit: WEBHOOK_BODY_LIMIT }, asRawBuffer);
+
+  ingest.post('/hooks/:tenantSlug/:sourceSlug', { bodyLimit: WEBHOOK_BODY_LIMIT }, async (req, reply) => {
+    const { tenantSlug, sourceSlug } = req.params as { tenantSlug: string; sourceSlug: string };
+
+    // Resolve the tenant, then the ENABLED source. Unknown tenant, unknown
+    // source, and disabled source all collapse to the SAME 404. (Note: a bad
+    // signature to an EXISTING enabled source returns 401, so a 401-vs-404
+    // split does reveal that a given tenant+source pair exists — this matches
+    // the spec and standard webhook behaviour, where the receiver endpoint is
+    // not itself a secret. The secret, idempotency, and cross-tenant runs are
+    // what stay protected; see the README trigger section.)
+    const tenant = await repos.findTenantBySlug(tenantSlug);
+    if (!tenant) return reply.code(404).send({ error: 'not_found' });
+    const source = await repos.getWebhookSourceForIngest(tenant.id, sourceSlug);
+    if (!source) return reply.code(404).send({ error: 'not_found' });
+
+    // Every content type in this scope parses to a Buffer; a non-Buffer body
+    // means an unexpected parser stringified it — fail CLOSED (415) rather than
+    // silently verify the HMAC over empty bytes (which would 401 a valid
+    // signature and quietly drop the delivery).
+    if (req.body != null && !Buffer.isBuffer(req.body)) {
+      return reply.code(415).send({ error: 'unsupported_media_type' });
+    }
+    const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    // Idempotency identity: the caller's X-MAS-Delivery header when present,
+    // else a content hash (identical body == identical delivery).
+    const deliveryHeader = req.headers['x-mas-delivery'];
+    const deliveryKey =
+      typeof deliveryHeader === 'string' && deliveryHeader.trim()
+        ? deliveryHeader.trim()
+        : crypto.createHash('sha256').update(raw).digest('hex');
+
+    // RAW-BODY HMAC — the only authentication this route has.
+    if (!verifyWebhookSignature(req.headers['x-mas-signature'], raw, source.secret)) {
+      // Ledger the failed attempt (best-effort: ON CONFLICT DO NOTHING never
+      // disturbs an accepted row already holding this key).
+      await repos
+        .claimWebhookDelivery(tenant.id, {
+          sourceId: source.id,
+          deliveryKey,
+          status: 'rejected',
+          reason: 'invalid_signature',
+        })
+        .catch((err) => req.log.warn({ err }, 'rejected-delivery ledger write failed'));
+      return reply.code(401).send({ error: 'invalid_signature' });
+    }
+
+    // IDEMPOTENCY: claim the delivery key FIRST (insert, ON CONFLICT DO
+    // NOTHING). A replay finds the key taken and is answered with the SAME
+    // run — nothing is started twice.
+    let delivery = await repos.claimWebhookDelivery(tenant.id, {
+      sourceId: source.id,
+      deliveryKey,
+      status: 'accepted',
+    });
+    if (!delivery) {
+      const existing = await repos.getWebhookDelivery(tenant.id, source.id, deliveryKey);
+      if (!existing) {
+        // Insert conflicted but the row is unreadable — transient DB weirdness.
+        return reply.code(500).send({ error: 'delivery_ledger_inconsistent' });
+      }
+      if (existing.status !== 'rejected') {
+        // 'accepted' (or 'duplicate') -> a run was started (or is being started
+        // right now by a concurrent first delivery); answer with its run_id.
+        // We deliberately do NOT reclaim an 'accepted' row even when run_id is
+        // still null: that null is the brief window between claim and settle of
+        // an in-flight first delivery, and reclaiming it would start a SECOND
+        // run for the same key. The start path settles a genuine failure back to
+        // 'rejected' (reclaimable), so the only way an 'accepted'/null row
+        // persists is a hard gateway crash mid-request — a rare edge that fails
+        // safe (idempotency preserved; at most one delivery lost, never doubled).
+        return reply.code(200).send({ status: 'duplicate', run_id: existing.run_id });
+      }
+      // The key is held by a REJECTED attempt (bad signature, missing task,
+      // start failure). A now-valid delivery reclaims it — a failed attempt
+      // must not burn the key forever. The status-filtered update is the
+      // atomic claim; a concurrent loser is answered as a duplicate.
+      const reclaimed = await repos.reclaimRejectedWebhookDelivery(tenant.id, existing.id);
+      if (!reclaimed) {
+        const settled = await repos.getWebhookDelivery(tenant.id, source.id, deliveryKey);
+        return reply.code(200).send({ status: 'duplicate', run_id: settled?.run_id ?? null });
+      }
+      delivery = { ...existing, status: 'accepted', reason: null };
+    }
+
+    // Fresh delivery: NOW parse the JSON (signature already proven over the
+    // raw bytes). task is required.
+    let parsed: unknown = undefined;
+    try {
+      parsed = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : undefined;
+    } catch {
+      parsed = undefined;
+    }
+    const task =
+      parsed && typeof parsed === 'object' && typeof (parsed as { task?: unknown }).task === 'string'
+        ? ((parsed as { task: string }).task).trim()
+        : '';
+    if (!task) {
+      await repos.updateWebhookDelivery(tenant.id, delivery.id, { status: 'rejected', reason: 'task_required' });
+      return reply
+        .code(400)
+        .send({ error: 'task_required', detail: 'JSON body must include a non-empty string "task".' });
+    }
+
+    // Start the run through the SAME pipeline as POST /runs — trigger_type
+    // 'webhook', trigger_ref this delivery, audited as 'webhook:<sourceSlug>'.
+    // CRUCIAL: the delivery is currently 'accepted' with a null run_id. If the
+    // start fails we MUST settle it back to 'rejected' (reclaimable) — leaving
+    // it 'accepted'/null would make every replay of this key answer 'duplicate'
+    // with a null run_id and NEVER start a run. startRun's pre-workflow writes
+    // (insertRun/appendAudit) can throw on a DB blip, so guard the throw too.
+    let started: StartRunOutcome;
+    try {
+      started = await startRun({
+        tenant: { id: tenant.id, slug: tenant.slug, name: tenant.name },
+        agentName: source.agent_name,
+        task,
+        triggerType: 'webhook',
+        triggerRef: delivery.id,
+        actor: `webhook:${sourceSlug}`,
+        log: req.log,
+      });
+    } catch (err) {
+      req.log.error({ err }, 'startRun threw for a webhook delivery');
+      await repos
+        .updateWebhookDelivery(tenant.id, delivery.id, { status: 'rejected', reason: 'start_failed' })
+        .catch((e) => req.log.warn({ err: e }, 'failed to settle delivery rejected after start threw'));
+      return reply.code(502).send({ error: 'workflow_start_failed' });
+    }
+    if (!started.ok) {
+      await repos.updateWebhookDelivery(tenant.id, delivery.id, { status: 'rejected', reason: started.error });
+      if (started.error === 'unknown_agent') {
+        // The registered agent no longer resolves (deleted since registration).
+        return reply.code(400).send({ error: 'unknown_agent' });
+      }
+      return reply.code(502).send({ error: 'workflow_start_failed' });
+    }
+
+    await repos.updateWebhookDelivery(tenant.id, delivery.id, { status: 'accepted', runId: started.runId });
+    return reply.code(202).send({ run_id: started.runId, status: 'accepted' });
+  });
+});
+
+// ---- Schedules — cron agents as Temporal Schedules (tenant-key auth) --------
+
+function isValidIanaTimezone(tz: string): boolean {
+  try {
+    // Intl throws RangeError for anything that is not a valid IANA zone.
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ---- POST /schedules — create a schedule + its Temporal Schedule ----
+app.post('/schedules', { preHandler: authenticate }, async (req, reply) => {
+  const tenant = req.tenant!;
+  const body = (req.body ?? {}) as {
+    name?: unknown;
+    agent_name?: unknown;
+    task_template?: unknown;
+    cron?: unknown;
+    timezone?: unknown;
+  };
+
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  if (!name) return reply.code(400).send({ error: 'name_required', detail: 'Provide a non-empty schedule "name".' });
+  const agentName = typeof body.agent_name === 'string' ? body.agent_name.trim() : '';
+  if (!agentName) {
+    return reply.code(400).send({ error: 'agent_name_required', detail: 'Provide the agent this schedule runs.' });
+  }
+  const taskTemplate = typeof body.task_template === 'string' ? body.task_template.trim() : '';
+  if (!taskTemplate) {
+    return reply.code(400).send({
+      error: 'task_template_required',
+      detail: 'Provide a non-empty "task_template" ({{scheduled_time}} is substituted per fire).',
+    });
+  }
+  const cron = typeof body.cron === 'string' ? body.cron.trim() : '';
+  if (!cron) return reply.code(400).send({ error: 'cron_required', detail: 'Provide a cron expression.' });
+  const timezone = typeof body.timezone === 'string' && body.timezone.trim() ? body.timezone.trim() : 'Asia/Riyadh';
+  if (!isValidIanaTimezone(timezone)) {
+    return reply.code(400).send({ error: 'invalid_timezone', detail: `"${timezone}" is not a valid IANA timezone.` });
+  }
+  // Same visibility resolution as POST /runs.
+  const version = await repos.resolveAgentLatestVersion(tenant.id, agentName);
+  if (!version) {
+    return reply
+      .code(400)
+      .send({ error: 'unknown_agent', detail: `No agent named "${agentName}" is available to this tenant.` });
+  }
+
+  // Row first (its id names the Temporal Schedule), Temporal Schedule second;
+  // a failed create rolls BOTH back so the two can never diverge (see the
+  // catch: it deletes the possibly-created Temporal schedule as well as the
+  // row, because a create RPC can fail client-side AFTER the server durably
+  // committed the schedule — otherwise an orphaned schedule would fire forever
+  // with no row to pause or delete it).
+  const row = await repos.createSchedule(tenant.id, { name, agentName, taskTemplate, cron, timezone });
+  if (!row) {
+    return reply.code(409).send({ error: 'name_taken', detail: `A schedule named "${name}" already exists.` });
+  }
+
+  const temporalScheduleId = `sched-${row.id}`;
+  try {
+    const client = await getTemporal();
+    // CRON VALIDATION IS DELEGATED TO TEMPORAL: the server parses the spec at
+    // create time and rejects a bad expression with INVALID_ARGUMENT — the one
+    // parser that matters is the one that will run the schedule.
+    await client.schedule.create({
+      scheduleId: temporalScheduleId,
+      spec: { cronExpressions: [cron], timezone },
+      // A slow run must NOT stack a second one: a fire that lands while the
+      // previous scheduledRun (and its agentRun child) is still open is
+      // skipped outright.
+      policies: { overlap: ScheduleOverlapPolicy.SKIP },
+      action: {
+        type: 'startWorkflow',
+        workflowType: 'scheduledRun',
+        taskQueue: CONFIG.taskQueue,
+        workflowId: `sched-${row.id}-fire`,
+        args: [
+          {
+            scheduleDbId: row.id,
+            tenantId: tenant.id,
+            tenantSlug: tenant.slug,
+            agentName,
+            taskTemplate,
+          },
+        ],
+      },
+    });
+  } catch (err) {
+    // Roll back BOTH sides. The Temporal schedule may or may not have been
+    // created (a client-side timeout/reset can strike after the server commits),
+    // so attempt to delete it too, tolerating not-found — leaving it alive would
+    // fire the workflow forever with no row to stop it. Delete the schedule
+    // before the row so a failure of the (best-effort) Temporal delete does not
+    // skip the row cleanup.
+    try {
+      const client = await getTemporal();
+      await client.schedule.getHandle(temporalScheduleId).delete();
+    } catch (delErr) {
+      if (!(delErr instanceof ScheduleNotFoundError)) {
+        req.log.warn({ err: delErr, scheduleId: temporalScheduleId }, 'schedule-create rollback: temporal delete failed');
+      }
+    }
+    await repos.deleteSchedule(tenant.id, row.id).catch(() => undefined);
+    // A refused SPEC (bad cron) must be the caller's 400, not a 502. The TS SDK
+    // surfaces "INVALID_ARGUMENT: Invalid schedule spec" as a plain TypeError
+    // (see ScheduleClient.rethrowGrpcError); other INVALID_ARGUMENTs arrive as
+    // ServiceError wrapping the gRPC error (code 3) in its cause chain.
+    let invalidSpec = err instanceof TypeError;
+    for (let cur: unknown = err, depth = 0; !invalidSpec && cur && typeof cur === 'object' && depth < 5; cur = (cur as { cause?: unknown }).cause, depth++) {
+      if ((cur as { code?: unknown }).code === 3) invalidSpec = true;
+    }
+    if (invalidSpec) {
+      return reply.code(400).send({
+        error: 'invalid_cron',
+        detail: err instanceof Error ? err.message : 'Temporal rejected the cron expression.',
+      });
+    }
+    req.log.error({ err }, 'temporal schedule create failed');
+    return reply.code(502).send({ error: 'schedule_create_failed' });
+  }
+
+  await repos.setScheduleTemporalId(tenant.id, row.id, temporalScheduleId);
+  await repos.appendAudit(tenant.id, {
+    actor: `tenant:${tenant.slug}`,
+    action: 'schedule.created',
+    resourceType: 'schedule',
+    resourceId: row.id,
+    detail: { name, agent_name: agentName, cron, timezone },
+    dedupeKey: `${row.id}:schedule.created`,
+  });
+
+  return reply.code(201).send({
+    id: row.id,
+    name: row.name,
+    agent_name: row.agent_name,
+    task_template: row.task_template,
+    cron: row.cron,
+    timezone: row.timezone,
+    enabled: row.enabled,
+    temporal_schedule_id: temporalScheduleId,
+    created_at: row.created_at,
+  });
+});
+
+// ---- GET /schedules — the tenant's schedules ----
+app.get('/schedules', { preHandler: authenticate }, async (req) => ({
+  schedules: await repos.listSchedules(req.tenant!.id),
+}));
+
+// Shared plumbing for pause/resume/delete: tenant-scoped lookup (cross-tenant
+// probes 404 indistinguishably), then the Temporal handle op, then the row.
+function scheduleTemporalId(row: { id: string; temporal_schedule_id: string | null }): string {
+  return row.temporal_schedule_id ?? `sched-${row.id}`;
+}
+
+function scheduleOpHandler(op: 'pause' | 'resume' | 'delete') {
+  return async (req: FastifyRequest, reply: FastifyReply) => {
+    const tenant = req.tenant!;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const row = await repos.getSchedule(tenant.id, id);
+    if (!row) return reply.code(404).send({ error: 'not_found' });
+
+    try {
+      const client = await getTemporal();
+      const handle = client.schedule.getHandle(scheduleTemporalId(row));
+      if (op === 'pause') await handle.pause('paused via MAS API');
+      else if (op === 'resume') await handle.unpause('resumed via MAS API');
+      else await handle.delete();
+    } catch (err) {
+      if (err instanceof ScheduleNotFoundError) {
+        // Already gone on the Temporal side. For pause/delete that IS the
+        // desired end state — tolerate and fall through to the row update.
+        // Resume cannot succeed against a missing schedule: fail honestly.
+        if (op === 'resume') {
+          req.log.error({ err }, 'resume target temporal schedule missing');
+          return reply.code(502).send({ error: 'temporal_schedule_missing' });
+        }
+      } else {
+        req.log.error({ err }, `temporal schedule ${op} failed`);
+        return reply.code(502).send({ error: 'schedule_op_failed' });
+      }
+    }
+
+    if (op === 'delete') await repos.deleteSchedule(tenant.id, id);
+    else await repos.setScheduleEnabled(tenant.id, id, op === 'resume');
+
+    await repos.appendAudit(tenant.id, {
+      actor: `tenant:${tenant.slug}`,
+      action: `schedule.${op === 'delete' ? 'deleted' : op === 'pause' ? 'paused' : 'resumed'}`,
+      resourceType: 'schedule',
+      resourceId: id,
+      detail: { name: row.name },
+      // pause/resume can legitimately recur — key each occurrence uniquely.
+      dedupeKey: `${id}:schedule.${op}:${Date.now()}`,
+    });
+
+    if (op === 'delete') return { ok: true, id, deleted: true };
+    return { ok: true, id, enabled: op === 'resume' };
+  };
+}
+app.post('/schedules/:id/pause', { preHandler: authenticate }, scheduleOpHandler('pause'));
+app.post('/schedules/:id/resume', { preHandler: authenticate }, scheduleOpHandler('resume'));
+app.delete('/schedules/:id', { preHandler: authenticate }, scheduleOpHandler('delete'));
 
 // ---- GET /healthz — Temporal + Supabase connectivity (no auth, no data) ----
 app.get('/healthz', async (_req, reply) => {

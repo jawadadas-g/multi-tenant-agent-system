@@ -1,9 +1,19 @@
 /**
- * PLATFORM EXIT TEST (phases 0-2) — exercises the whole platform end-to-end
+ * PLATFORM EXIT TEST (phases 0-3) — exercises the whole platform end-to-end
  * against running infra + worker + gateway. Every phase-0/phase-1 assertion is
  * kept; phase 2 adds platform tools, taint tracking, budgets, and the carry-over
  * fixes. supplier-assistant now has v2 (latest — it adds the platform tools +
  * web budget), so a fresh run pins v2 and the version-pinning test inserts v3.
+ *
+ *   Phase 3 (added):
+ *     16. schedules: a Temporal Schedule created via POST /schedules fires
+ *         within ~90s and produces a COMPLETED run with trigger_type
+ *         'schedule' + trigger_ref = the schedule id; the Temporal schedule
+ *         carries ScheduleOverlapPolicy SKIP; pausing stops fires (~70s watch);
+ *         deleting removes both the row and the Temporal schedule. Adds ~3min
+ *         of wall-clock — set E2E_SCHEDULES=0 to skip (default ON). GET /runs
+ *         rows carry trigger_type ('api' for the earlier runs).
+ *         (Webhook ingestion/idempotency/auth is covered by test-webhooks.ts.)
  *
  *   Phase 2 (added):
  *     11. platform tools: get_current_datetime + calculator complete real runs
@@ -46,6 +56,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { Connection, Client } from '@temporalio/client';
 import { CONFIG } from '../src/config';
 import { getServiceClient } from '../src/db/client';
 
@@ -165,7 +176,7 @@ async function main(): Promise<void> {
   const acmeKey = keys['acme-energy'];
   const gulfKey = keys['gulf-fuels'];
 
-  console.log(`\n== Phase-1 platform e2e against ${BASE} ==\n`);
+  console.log(`\n== Platform e2e (phases 0-3) against ${BASE} ==\n`);
 
   // resolve tenant ids up front (used by many DB checks)
   const { data: tenantRows, error: tErr } = await db
@@ -183,13 +194,25 @@ async function main(): Promise<void> {
 
   // ---- 1. acme-energy full loop (with explicit agent_name + targeted approval) ----
   console.log('\n-- 1. acme-energy: create -> gate -> targeted approve -> complete --');
+  // Resolve the CURRENT latest version up front: section 13 inserts a new
+  // version every run, so the latest is v2 only on a fresh seed — hardcoding 2
+  // would fail every re-run. Section 5 asserts pinned === echoed === latest.
+  const { data: agentPre, error: agentPreErr } = await db
+    .from('agents').select('id').eq('name', AGENT_NAME).is('tenant_id', null).single();
+  if (agentPreErr) throw new Error(`agent lookup failed: ${agentPreErr.message}`);
+  const { data: latestPre, error: latestPreErr } = await db
+    .from('agent_versions').select('id, version')
+    .eq('agent_id', (agentPre as any).id)
+    .order('version', { ascending: false }).limit(1).single();
+  if (latestPreErr) throw new Error(`latest version lookup failed: ${latestPreErr.message}`);
+
   const created = await api(acmeKey, 'POST', '/runs', { task: TASK, agent_name: AGENT_NAME });
   check('POST /runs (acme) -> 201 with run_id + workflow_id',
     created.status === 201 && typeof created.json?.run_id === 'string' && typeof created.json?.workflow_id === 'string',
     `status=${created.status}`);
-  check('POST /runs response echoes agent_version (id + version 2 + model)',
-    typeof created.json?.agent_version?.id === 'string' &&
-      created.json?.agent_version?.version === 2 &&
+  check('POST /runs response echoes agent_version (the latest at start, with id + model)',
+    created.json?.agent_version?.id === (latestPre as any).id &&
+      created.json?.agent_version?.version === (latestPre as any).version &&
       typeof created.json?.agent_version?.model === 'string',
     JSON.stringify(created.json?.agent_version));
   const acmeRunId: string = created.json.run_id;
@@ -585,6 +608,124 @@ async function main(): Promise<void> {
   check('default GET (no params) returns the whole short run, uncapped-in-practice (<=200)',
     Array.isArray(done.events) && done.events.length > 3 && done.events.length <= 200 && done.events_next_after === undefined,
     `count=${done.events.length}`);
+
+  // ---- 16. schedules: fire -> run, overlap SKIP, pause stops fires, delete ----
+  // Gated by E2E_SCHEDULES (default ON; set E2E_SCHEDULES=0 to skip): the
+  // every-minute cron needs a ~90s fire window plus a ~70s paused watch.
+  console.log('\n-- 16. schedules (cron trigger via Temporal Schedules) --');
+  if (process.env.E2E_SCHEDULES === '0') {
+    skip('schedules end-to-end (fire, overlap SKIP, pause, delete)', 'E2E_SCHEDULES=0');
+  } else {
+    const schedName = `e2e-sched-${Date.now().toString(36)}`;
+    const schedCreated = await api(acmeKey, 'POST', '/schedules', {
+      name: schedName,
+      agent_name: AGENT_NAME,
+      task_template:
+        'Scheduled check at {{scheduled_time}}: reply with exactly the word OK and nothing else. Do not use any tools.',
+      cron: '* * * * *', // fire every minute so the e2e can observe one
+      timezone: 'Asia/Riyadh',
+    });
+    check('POST /schedules -> 201 with a temporal_schedule_id',
+      schedCreated.status === 201 && typeof schedCreated.json?.temporal_schedule_id === 'string',
+      `status=${schedCreated.status} ${JSON.stringify(schedCreated.json)?.slice(0, 120)}`);
+    const schedId: string = schedCreated.json.id;
+    const temporalScheduleId: string = schedCreated.json.temporal_schedule_id;
+
+    // Cron validation is Temporal's own parser (the one that will run it).
+    const badCron = await api(acmeKey, 'POST', '/schedules', {
+      name: `${schedName}-bad`, agent_name: AGENT_NAME, task_template: 'x', cron: 'definitely not a cron',
+    });
+    check('POST /schedules with an invalid cron -> 400 invalid_cron',
+      badCron.status === 400 && badCron.json?.error === 'invalid_cron', `status=${badCron.status}`);
+
+    // Describe the Temporal schedule directly: the overlap policy must be SKIP
+    // (a slow run must never stack a second one).
+    const connection = await Connection.connect({ address: CONFIG.temporalAddress });
+    const tClient = new Client({ connection, namespace: CONFIG.temporalNamespace });
+    try {
+      const desc = await tClient.schedule.getHandle(temporalScheduleId).describe();
+      check('the Temporal schedule carries ScheduleOverlapPolicy SKIP',
+        desc.policies?.overlap === 'SKIP', `overlap=${String(desc.policies?.overlap)}`);
+
+      // Wait for one fire: a run with trigger_type 'schedule' + trigger_ref =
+      // the schedule id (max ~90s — the every-minute cron fires within 60).
+      let fireRunId: string | null = null;
+      const fireStart = Date.now();
+      while (Date.now() - fireStart < 90_000) {
+        const { data: fireRows } = await db
+          .from('runs')
+          .select('id')
+          .eq('trigger_ref', schedId)
+          .eq('trigger_type', 'schedule')
+          .limit(1);
+        if (fireRows && fireRows.length > 0) { fireRunId = (fireRows[0] as any).id; break; }
+        await sleep(2000);
+      }
+      check('a fire created a run with trigger_type schedule + trigger_ref = the schedule id (within ~90s)',
+        !!fireRunId, fireRunId ?? 'no run appeared');
+
+      if (fireRunId) {
+        const fireDone = await driveRejectingGates(acmeKey, fireRunId, 'e2e: a scheduled check needs no gated call');
+        check('the scheduled run completes', fireDone.status === 'completed', `status=${fireDone.status}`);
+        const fireView = await api(acmeKey, 'GET', `/runs/${fireRunId}`);
+        check('GET /runs/:id reports trigger_type schedule + trigger_ref for the scheduled run',
+          fireView.json?.trigger_type === 'schedule' && fireView.json?.trigger_ref === schedId,
+          `trigger_type=${fireView.json?.trigger_type}`);
+      } else {
+        skip('the scheduled run completes', 'no fire observed');
+        skip('GET /runs/:id reports trigger_type schedule for the scheduled run', 'no fire observed');
+      }
+
+      // Pause -> no NEW scheduled run for ~70s (one full cron slot + margin).
+      const paused = await api(acmeKey, 'POST', `/schedules/${schedId}/pause`);
+      check('POST /schedules/:id/pause -> ok with enabled=false',
+        paused.status === 200 && paused.json?.enabled === false, `status=${paused.status}`);
+      await sleep(2000); // let any fire already in flight land before baselining
+      const countScheduledRuns = async (): Promise<number> => {
+        const { count, error } = await db
+          .from('runs')
+          .select('id', { count: 'exact', head: true })
+          .eq('trigger_ref', schedId);
+        if (error) throw new Error(error.message);
+        return count ?? 0;
+      };
+      const baseline = await countScheduledRuns();
+      console.log(`   paused; watching for stray fires for 70s (baseline ${baseline} run(s))…`);
+      await sleep(70_000);
+      const afterPause = await countScheduledRuns();
+      check('no new scheduled run appears for ~70s while paused',
+        afterPause === baseline, `${baseline} -> ${afterPause}`);
+
+      // Delete -> the row is gone AND the Temporal schedule is gone.
+      const del = await api(acmeKey, 'DELETE', `/schedules/${schedId}`);
+      check('DELETE /schedules/:id -> ok', del.status === 200 && del.json?.deleted === true, `status=${del.status}`);
+      const afterList = await api(acmeKey, 'GET', '/schedules');
+      check('the schedule row is gone from GET /schedules',
+        !((afterList.json?.schedules ?? []) as any[]).some((s) => s.id === schedId));
+      let describeFails = false;
+      try {
+        await tClient.schedule.getHandle(temporalScheduleId).describe();
+      } catch {
+        describeFails = true;
+      }
+      check('the Temporal schedule is gone (describe throws)', describeFails);
+
+      // Trigger badges data on the runs list: the earlier API-started runs say
+      // 'api'; the scheduled one says 'schedule'.
+      const runsList = await api(acmeKey, 'GET', '/runs');
+      const listRows = (runsList.json?.runs ?? []) as any[];
+      check("GET /runs rows carry trigger_type, and the earlier API run is 'api'",
+        listRows.length > 0 && listRows.every((r) => typeof r.trigger_type === 'string') &&
+          listRows.some((r) => r.id === acmeRunId && r.trigger_type === 'api'),
+        `rows=${listRows.length}`);
+      if (fireRunId) {
+        check("the scheduled run appears in GET /runs with trigger_type 'schedule'",
+          listRows.some((r) => r.id === fireRunId && r.trigger_type === 'schedule'));
+      }
+    } finally {
+      await connection.close();
+    }
+  }
 
   // ---- summary ----
   const failed = results.filter((r) => !r.pass);

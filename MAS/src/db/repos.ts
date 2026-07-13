@@ -14,7 +14,7 @@
  * activity is retried by the activity retry policy.
  */
 import { getServiceClient } from './client';
-import type { AgentVersionResolved, RunStatus, RunEventType } from '../shared/types';
+import type { AgentVersionResolved, RunStatus, RunEventType, RunTriggerType } from '../shared/types';
 
 export interface TenantRow {
   id: string;
@@ -35,6 +35,12 @@ export interface RunRow {
   /** Phase 2: true once the run has executed a tool whose contract taints
    *  (fetched web content / search results). Surfaced to a human approver. */
   tainted: boolean;
+  /** Phase 3: how the run started — 'api' (human POST), 'webhook' (external
+   *  system), or 'schedule' (Temporal Schedule fire). */
+  trigger_type: RunTriggerType;
+  /** Phase 3: the webhook_deliveries.id or schedules.id that caused the run
+   *  (NULL for 'api'). */
+  trigger_ref: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -135,6 +141,41 @@ export async function findTenantByApiKeyHash(apiKeyHash: string): Promise<Tenant
     .eq('enabled', true)
     .maybeSingle();
   if (error) fail('findTenantByApiKeyHash', error.message);
+  return (data as TenantRow | null) ?? null;
+}
+
+/** Is this tenant currently enabled? `tenants.enabled` is the platform kill
+ *  switch — the API path (findTenantByApiKeyHash) and the webhook ingest path
+ *  (findTenantBySlug) both filter enabled=true on every request, so a disabled
+ *  tenant is locked out live. Schedule fires have no request to re-authenticate,
+ *  so the scheduled-run activity consults this explicitly (a disabled tenant's
+ *  schedules must stop producing runs). Returns false for a disabled OR
+ *  nonexistent tenant. */
+export async function isTenantEnabled(tenantId: string): Promise<boolean> {
+  const { data, error } = await db()
+    .from('tenants')
+    .select('enabled')
+    .eq('id', tenantId)
+    .eq('enabled', true)
+    .maybeSingle();
+  if (error) fail('isTenantEnabled', error.message);
+  return !!data;
+}
+
+/** Resolve an ENABLED tenant by its public slug. Like findTenantByApiKeyHash,
+ *  this is an entry-point exception to the tenantId-first rule: the webhook
+ *  ingest path (POST /hooks/:tenantSlug/:sourceSlug) has no API key — it is
+ *  authenticated per-source by HMAC — and must first resolve which tenant the
+ *  path names. Unknown and disabled tenants both return null so the caller's
+ *  404 is indistinguishable. */
+export async function findTenantBySlug(slug: string): Promise<TenantRow | null> {
+  const { data, error } = await db()
+    .from('tenants')
+    .select('id, slug, name, enabled')
+    .eq('slug', slug)
+    .eq('enabled', true)
+    .maybeSingle();
+  if (error) fail('findTenantBySlug', error.message);
   return (data as TenantRow | null) ?? null;
 }
 
@@ -336,30 +377,44 @@ export async function createAgentVersion(
     agentId = (inserted as { id: string }).id;
   }
 
-  const { data: latest, error: lvErr } = await db()
-    .from('agent_versions')
-    .select('version')
-    .eq('agent_id', agentId)
-    .order('version', { ascending: false })
-    .limit(1);
-  if (lvErr) fail('createAgentVersion', lvErr.message);
-  const nextVersion = ((latest as Array<{ version: number }>) ?? [])[0]?.version + 1 || 1;
+  // CONCURRENT VERSION CREATION: read-latest + insert is not atomic, so two
+  // callers saving the same agent at once can both read latest=N and both try
+  // to insert N+1 — the (agent_id, version) unique constraint rejects the
+  // loser with a unique violation (23505). That is a transient collision, not
+  // a caller error: retry the read-latest+insert so the loser re-reads N+1 and
+  // lands on N+2. Bounded at 3 attempts so a genuine constraint bug cannot
+  // spin forever.
+  const MAX_VERSION_ATTEMPTS = 3;
+  for (let attempt = 1; ; attempt++) {
+    const { data: latest, error: lvErr } = await db()
+      .from('agent_versions')
+      .select('version')
+      .eq('agent_id', agentId)
+      .order('version', { ascending: false })
+      .limit(1);
+    if (lvErr) fail('createAgentVersion', lvErr.message);
+    const nextVersion = ((latest as Array<{ version: number }>) ?? [])[0]?.version + 1 || 1;
 
-  const { data: vRow, error: vInsErr } = await db()
-    .from('agent_versions')
-    .insert({
-      agent_id: agentId,
-      version: nextVersion,
-      model: spec.model,
-      system_prompt: spec.systemPrompt,
-      enabled_tools: spec.enabledTools,
-      tool_budgets: spec.toolBudgets,
-      max_iterations: spec.maxIterations,
-    })
-    .select('id')
-    .single();
-  if (vInsErr) fail('createAgentVersion', vInsErr.message);
-  return { agentId, versionId: (vRow as { id: string }).id, version: nextVersion };
+    const { data: vRow, error: vInsErr } = await db()
+      .from('agent_versions')
+      .insert({
+        agent_id: agentId,
+        version: nextVersion,
+        model: spec.model,
+        system_prompt: spec.systemPrompt,
+        enabled_tools: spec.enabledTools,
+        tool_budgets: spec.toolBudgets,
+        max_iterations: spec.maxIterations,
+      })
+      .select('id')
+      .single();
+    if (!vInsErr) return { agentId, versionId: (vRow as { id: string }).id, version: nextVersion };
+    if (vInsErr.code !== '23505' || attempt >= MAX_VERSION_ATTEMPTS) {
+      fail('createAgentVersion', vInsErr.message);
+    }
+    // unique violation on (agent_id, version) — another writer took this
+    // version number between our read and insert; loop and re-read.
+  }
 }
 
 // ---- runs ----
@@ -368,29 +423,50 @@ export async function createAgentVersion(
 export async function listRuns(
   tenantId: string,
   limit = 50,
-): Promise<Array<Pick<RunRow, 'id' | 'agent_name' | 'status' | 'tainted' | 'task' | 'created_at' | 'agent_version_id'>>> {
+): Promise<Array<Pick<RunRow, 'id' | 'agent_name' | 'status' | 'tainted' | 'task' | 'created_at' | 'agent_version_id' | 'trigger_type' | 'trigger_ref'>>> {
   const { data, error } = await db()
     .from('runs')
-    .select('id, agent_name, status, tainted, task, created_at, agent_version_id')
+    .select('id, agent_name, status, tainted, task, created_at, agent_version_id, trigger_type, trigger_ref')
     .eq('tenant_id', tenantId)
     .order('created_at', { ascending: false })
     .limit(limit);
   if (error) fail('listRuns', error.message);
-  return (data as Array<Pick<RunRow, 'id' | 'agent_name' | 'status' | 'tainted' | 'task' | 'created_at' | 'agent_version_id'>>) ?? [];
+  return (data as Array<Pick<RunRow, 'id' | 'agent_name' | 'status' | 'tainted' | 'task' | 'created_at' | 'agent_version_id' | 'trigger_type' | 'trigger_ref'>>) ?? [];
 }
 
+/** Create the run row. Idempotent on the id (ON CONFLICT DO NOTHING): the
+ *  gateway generates a fresh uuid per request, but the createScheduledRun
+ *  activity derives its id deterministically in the workflow, so a retried
+ *  activity must land harmlessly on the existing row. `triggerType` records how
+ *  the run started; `triggerRef` points at the causing webhook_deliveries /
+ *  schedules row. */
 export async function insertRun(
   tenantId: string,
-  run: { id: string; workflowId: string; agentName: string; task: string; status: RunStatus },
+  run: {
+    id: string;
+    workflowId: string;
+    agentName: string;
+    task: string;
+    status: RunStatus;
+    triggerType?: RunTriggerType;
+    triggerRef?: string | null;
+  },
 ): Promise<void> {
-  const { error } = await db().from('runs').insert({
-    id: run.id,
-    tenant_id: tenantId,
-    workflow_id: run.workflowId,
-    agent_name: run.agentName,
-    task: run.task,
-    status: run.status,
-  });
+  const { error } = await db()
+    .from('runs')
+    .upsert(
+      {
+        id: run.id,
+        tenant_id: tenantId,
+        workflow_id: run.workflowId,
+        agent_name: run.agentName,
+        task: run.task,
+        status: run.status,
+        trigger_type: run.triggerType ?? 'api',
+        trigger_ref: run.triggerRef ?? null,
+      },
+      { onConflict: 'id', ignoreDuplicates: true },
+    );
   if (error) fail('insertRun', error.message);
 }
 
@@ -697,6 +773,286 @@ export async function listPendingApprovals(tenantId: string, runId: string): Pro
     .order('requested_at', { ascending: true });
   if (error) fail('listPendingApprovals', error.message);
   return (data as PendingApprovalRow[]) ?? [];
+}
+
+// ---- webhook_sources (phase 3: inbound webhook registrations) --------------
+
+/** A webhook source WITHOUT its secret — the shape every list/read path uses.
+ *  The secret is deliberately absent from this type: after creation it is only
+ *  ever read by getWebhookSourceForIngest (the HMAC verify path). */
+export interface WebhookSourceRow {
+  id: string;
+  slug: string;
+  description: string | null;
+  agent_name: string;
+  enabled: boolean;
+  created_at: string;
+}
+
+/**
+ * Register a webhook source. The secret is generated by the GATEWAY (32 random
+ * bytes, hex) and stored plaintext — HMAC verification needs the raw value;
+ * encrypting at rest is deferred to the phase-4 vault (see the migration
+ * comment). Returns null on a (tenant_id, slug) unique violation so the
+ * gateway can answer 409 instead of 500. The returned row does NOT echo the
+ * secret — the gateway already holds the value it generated.
+ */
+export async function createWebhookSource(
+  tenantId: string,
+  spec: { slug: string; description: string | null; agentName: string; secret: string },
+): Promise<WebhookSourceRow | null> {
+  const { data, error } = await db()
+    .from('webhook_sources')
+    .insert({
+      tenant_id: tenantId,
+      slug: spec.slug,
+      description: spec.description,
+      agent_name: spec.agentName,
+      secret: spec.secret,
+    })
+    .select('id, slug, description, agent_name, enabled, created_at')
+    .single();
+  if (error) {
+    if (error.code === '23505') return null; // slug already registered for this tenant
+    fail('createWebhookSource', error.message);
+  }
+  return data as WebhookSourceRow;
+}
+
+/** The tenant's webhook sources, newest first. NEVER selects the secret. */
+export async function listWebhookSources(tenantId: string): Promise<WebhookSourceRow[]> {
+  const { data, error } = await db()
+    .from('webhook_sources')
+    .select('id, slug, description, agent_name, enabled, created_at')
+    .eq('tenant_id', tenantId)
+    .order('created_at', { ascending: false });
+  if (error) fail('listWebhookSources', error.message);
+  return (data as WebhookSourceRow[]) ?? [];
+}
+
+/** Disable a webhook source (deliveries to it 404 like a nonexistent one).
+ *  Returns false when no such source belongs to this tenant, so a cross-tenant
+ *  probe gets the same 404 as a random uuid. */
+export async function disableWebhookSource(tenantId: string, sourceId: string): Promise<boolean> {
+  const { data, error } = await db()
+    .from('webhook_sources')
+    .update({ enabled: false })
+    .eq('tenant_id', tenantId)
+    .eq('id', sourceId)
+    .select('id');
+  if (error) fail('disableWebhookSource', error.message);
+  return ((data as Array<{ id: string }>) ?? []).length > 0;
+}
+
+/**
+ * THE dedicated verify path — the ONLY function that reads a webhook secret
+ * after creation. Resolves the ENABLED source by (tenant, slug) for the ingest
+ * route; unknown and disabled sources both return null (404-indistinguishable).
+ * The secret goes straight into the gateway's HMAC comparison and is never
+ * echoed anywhere.
+ */
+export async function getWebhookSourceForIngest(
+  tenantId: string,
+  slug: string,
+): Promise<{ id: string; agent_name: string; secret: string } | null> {
+  const { data, error } = await db()
+    .from('webhook_sources')
+    .select('id, agent_name, secret')
+    .eq('tenant_id', tenantId)
+    .eq('slug', slug)
+    .eq('enabled', true)
+    .maybeSingle();
+  if (error) fail('getWebhookSourceForIngest', error.message);
+  return (data as { id: string; agent_name: string; secret: string } | null) ?? null;
+}
+
+// ---- webhook_deliveries (phase 3: the idempotency ledger) -------------------
+
+export interface WebhookDeliveryRow {
+  id: string;
+  source_id: string;
+  delivery_key: string;
+  run_id: string | null;
+  status: 'accepted' | 'duplicate' | 'rejected';
+  reason: string | null;
+  received_at: string;
+}
+
+/**
+ * Claim a delivery key: INSERT the ledger row with ON CONFLICT
+ * (source_id, delivery_key) DO NOTHING. Returns the inserted row when this
+ * call won the key, or null when a row already exists (a replay — the caller
+ * then fetches the existing row and answers 'duplicate' with its run, or
+ * reclaims it if that row was 'rejected').
+ */
+export async function claimWebhookDelivery(
+  tenantId: string,
+  claim: { sourceId: string; deliveryKey: string; status: 'accepted' | 'rejected'; reason?: string | null },
+): Promise<WebhookDeliveryRow | null> {
+  const { data, error } = await db()
+    .from('webhook_deliveries')
+    .upsert(
+      {
+        tenant_id: tenantId,
+        source_id: claim.sourceId,
+        delivery_key: claim.deliveryKey,
+        status: claim.status,
+        reason: claim.reason ?? null,
+      },
+      { onConflict: 'source_id,delivery_key', ignoreDuplicates: true },
+    )
+    .select('id, source_id, delivery_key, run_id, status, reason, received_at');
+  if (error) fail('claimWebhookDelivery', error.message);
+  const rows = (data as WebhookDeliveryRow[]) ?? [];
+  return rows.length > 0 ? rows[0] : null; // empty -> conflicted (already delivered)
+}
+
+/** Fetch the existing ledger row for a delivery key (the replay path). */
+export async function getWebhookDelivery(
+  tenantId: string,
+  sourceId: string,
+  deliveryKey: string,
+): Promise<WebhookDeliveryRow | null> {
+  const { data, error } = await db()
+    .from('webhook_deliveries')
+    .select('id, source_id, delivery_key, run_id, status, reason, received_at')
+    .eq('tenant_id', tenantId)
+    .eq('source_id', sourceId)
+    .eq('delivery_key', deliveryKey)
+    .maybeSingle();
+  if (error) fail('getWebhookDelivery', error.message);
+  return (data as WebhookDeliveryRow | null) ?? null;
+}
+
+/** Re-claim a previously REJECTED row for a fresh valid delivery of the same
+ *  key (a rejected attempt — bad signature, missing task, start failure — must
+ *  not permanently burn the key). The status='rejected' filter makes the update
+ *  the atomic claim: exactly one concurrent caller flips it and gets `true`;
+ *  the rest see 0 rows updated and treat the delivery as a duplicate. */
+export async function reclaimRejectedWebhookDelivery(tenantId: string, deliveryId: string): Promise<boolean> {
+  const { data, error } = await db()
+    .from('webhook_deliveries')
+    .update({ status: 'accepted', reason: null })
+    .eq('tenant_id', tenantId)
+    .eq('id', deliveryId)
+    .eq('status', 'rejected')
+    .select('id');
+  if (error) fail('reclaimRejectedWebhookDelivery', error.message);
+  return ((data as Array<{ id: string }>) ?? []).length > 0;
+}
+
+/** Settle a claimed delivery: attach the created run ('accepted') or record
+ *  why it went nowhere ('rejected' + reason). */
+export async function updateWebhookDelivery(
+  tenantId: string,
+  deliveryId: string,
+  update: { status: 'accepted' | 'rejected'; runId?: string | null; reason?: string | null },
+): Promise<void> {
+  const { error } = await db()
+    .from('webhook_deliveries')
+    .update({
+      status: update.status,
+      run_id: update.runId ?? null,
+      reason: update.reason ?? null,
+    })
+    .eq('tenant_id', tenantId)
+    .eq('id', deliveryId);
+  if (error) fail('updateWebhookDelivery', error.message);
+}
+
+// ---- schedules (phase 3: cron agents via Temporal Schedules) ----------------
+
+export interface ScheduleRow {
+  id: string;
+  name: string;
+  agent_name: string;
+  task_template: string;
+  cron: string;
+  timezone: string;
+  enabled: boolean;
+  temporal_schedule_id: string | null;
+  created_at: string;
+}
+
+const SCHEDULE_COLUMNS = 'id, name, agent_name, task_template, cron, timezone, enabled, temporal_schedule_id, created_at';
+
+/** Insert a schedule row. Returns null on a (tenant_id, name) unique violation
+ *  so the gateway can answer 409. The Temporal Schedule is created by the
+ *  gateway AFTER this row exists (the row id names it: 'sched-<id>'); its id is
+ *  then stored via setScheduleTemporalId. */
+export async function createSchedule(
+  tenantId: string,
+  spec: { name: string; agentName: string; taskTemplate: string; cron: string; timezone: string },
+): Promise<ScheduleRow | null> {
+  const { data, error } = await db()
+    .from('schedules')
+    .insert({
+      tenant_id: tenantId,
+      name: spec.name,
+      agent_name: spec.agentName,
+      task_template: spec.taskTemplate,
+      cron: spec.cron,
+      timezone: spec.timezone,
+    })
+    .select(SCHEDULE_COLUMNS)
+    .single();
+  if (error) {
+    if (error.code === '23505') return null; // name already taken for this tenant
+    fail('createSchedule', error.message);
+  }
+  return data as ScheduleRow;
+}
+
+export async function listSchedules(tenantId: string): Promise<ScheduleRow[]> {
+  const { data, error } = await db()
+    .from('schedules')
+    .select(SCHEDULE_COLUMNS)
+    .eq('tenant_id', tenantId)
+    .order('created_at', { ascending: false });
+  if (error) fail('listSchedules', error.message);
+  return (data as ScheduleRow[]) ?? [];
+}
+
+export async function getSchedule(tenantId: string, scheduleId: string): Promise<ScheduleRow | null> {
+  const { data, error } = await db()
+    .from('schedules')
+    .select(SCHEDULE_COLUMNS)
+    .eq('tenant_id', tenantId)
+    .eq('id', scheduleId)
+    .maybeSingle();
+  if (error) fail('getSchedule', error.message);
+  return (data as ScheduleRow | null) ?? null;
+}
+
+export async function setScheduleTemporalId(
+  tenantId: string,
+  scheduleId: string,
+  temporalScheduleId: string,
+): Promise<void> {
+  const { error } = await db()
+    .from('schedules')
+    .update({ temporal_schedule_id: temporalScheduleId })
+    .eq('tenant_id', tenantId)
+    .eq('id', scheduleId);
+  if (error) fail('setScheduleTemporalId', error.message);
+}
+
+/** Mirror a pause/resume onto the row (the Temporal Schedule is the executor;
+ *  this column is what GET /schedules reports). */
+export async function setScheduleEnabled(tenantId: string, scheduleId: string, enabled: boolean): Promise<void> {
+  const { error } = await db()
+    .from('schedules')
+    .update({ enabled })
+    .eq('tenant_id', tenantId)
+    .eq('id', scheduleId);
+  if (error) fail('setScheduleEnabled', error.message);
+}
+
+/** Remove the schedule row (the gateway deletes the Temporal Schedule first,
+ *  tolerating already-gone). */
+export async function deleteSchedule(tenantId: string, scheduleId: string): Promise<void> {
+  const { error } = await db().from('schedules').delete().eq('tenant_id', tenantId).eq('id', scheduleId);
+  if (error) fail('deleteSchedule', error.message);
 }
 
 // ---- audit_log (append-only) ----

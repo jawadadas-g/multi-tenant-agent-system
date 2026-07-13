@@ -28,6 +28,8 @@ import type {
   CallClaudeInput,
   ChatMessage,
   ContentBlockLike,
+  CreateScheduledRunInput,
+  CreateScheduledRunResult,
   ExecuteToolInput,
   ExecuteToolResult,
   FinalizeTraceInput,
@@ -219,6 +221,88 @@ export async function executeTool(input: ExecuteToolInput): Promise<ExecuteToolR
 /** Attach the final answer to the trace and flush. */
 export async function finalizeTrace(input: FinalizeTraceInput): Promise<void> {
   await obs.finalizeTrace(input);
+}
+
+// ---- Scheduled-run activities (phase 3) ----
+
+/**
+ * Create the run row for ONE schedule fire — the scheduled counterpart of what
+ * the gateway does on POST /runs: resolve the agent to its latest version
+ * (tenant-private first, then global), insert the run (trigger_type
+ * 'schedule', trigger_ref the schedules.id, status 'queued'), and append the
+ * run.created audit row. The scheduledRun workflow then starts agentRun as a
+ * CHILD pinned to the version returned here (same race-closing pattern as the
+ * gateway passing agentVersionId into the workflow input).
+ *
+ * Idempotent across activity retries: runId/workflowId are workflow-
+ * deterministic, the run insert is ON CONFLICT DO NOTHING on the id, and the
+ * audit append dedupes on `${runId}:run.created`. An agent that no longer
+ * resolves (deleted since the schedule was created) is a configuration error a
+ * retry cannot fix -> NON-retryable, which fails this fire visibly in Temporal
+ * without touching the schedule itself.
+ *
+ * A DISABLED tenant (the platform kill switch) is honoured here: the API and
+ * webhook paths re-check tenants.enabled on every request, but a schedule fire
+ * has no request to authenticate, so a disabled tenant's schedules would
+ * otherwise keep firing and burning model tokens indefinitely. We short-circuit
+ * BEFORE writing anything and return skipped:true so the wrapper completes
+ * cleanly without a run row or a child workflow.
+ *
+ * ORDERING: every read/resolve that can fail runs BEFORE the two idempotent
+ * writes (insertRun, appendAudit), so a failure short of the writes cannot
+ * strand a half-created run row.
+ */
+export async function createScheduledRun(input: CreateScheduledRunInput): Promise<CreateScheduledRunResult> {
+  if (!(await repos.isTenantEnabled(input.tenantId))) {
+    // Disabled tenant — do not create a run or burn tokens; the wrapper returns.
+    return { skipped: true, agentVersionId: null };
+  }
+
+  const version = await repos.resolveAgentLatestVersion(input.tenantId, input.agentName);
+  if (!version) {
+    throw ApplicationFailure.nonRetryable(
+      `Schedule ${input.scheduleDbId}: no agent named "${input.agentName}" is available to this tenant.`,
+      'UnknownAgent',
+    );
+  }
+  // Read the schedule name (for the audit actor) before any write; a missing
+  // row (rare — deleting a schedule removes the Temporal schedule first) just
+  // degrades the actor to the id.
+  const schedule = await repos.getSchedule(input.tenantId, input.scheduleDbId);
+
+  await repos.insertRun(input.tenantId, {
+    id: input.runId,
+    workflowId: input.workflowId,
+    agentName: input.agentName,
+    task: input.task,
+    status: 'queued',
+    triggerType: 'schedule',
+    triggerRef: input.scheduleDbId,
+  });
+  await repos.appendAudit(input.tenantId, {
+    actor: `schedule:${schedule?.name ?? input.scheduleDbId}`,
+    action: 'run.created',
+    resourceType: 'run',
+    resourceId: input.runId,
+    detail: {
+      agent_name: input.agentName,
+      agent_version: version.version,
+      trigger_type: 'schedule',
+      trigger_ref: input.scheduleDbId,
+    },
+    dedupeKey: `${input.runId}:run.created`,
+  });
+
+  return { skipped: false, agentVersionId: version.agentVersionId };
+}
+
+/** The current wall-clock time as an ISO string. Exists ONLY as the
+ *  scheduledRun workflow's fallback for {{scheduled_time}} when Temporal did
+ *  not attach the TemporalScheduledStartTime search attribute — reading a
+ *  clock is I/O-adjacent nondeterminism, so it lives in an activity (the
+ *  recorded result replays deterministically). */
+export async function getCurrentIsoTime(): Promise<string> {
+  return new Date().toISOString();
 }
 
 // ---- Persistence activities (Supabase) ----

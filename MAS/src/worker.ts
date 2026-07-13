@@ -13,9 +13,10 @@ async function run(): Promise<void> {
   try {
     const worker = await Worker.create({
       connection,
-      // Temporal bundles the workflow file itself (it must stay deterministic),
-      // so we point it at the module rather than importing the code here.
-      workflowsPath: require.resolve('./workflows/agentRun'),
+      // Temporal bundles the workflow code itself (it must stay deterministic),
+      // so we point it at the registry module (agentRun + scheduledRun) rather
+      // than importing the code here.
+      workflowsPath: require.resolve('./workflows'),
       activities,
       taskQueue: TASK_QUEUE,
     });

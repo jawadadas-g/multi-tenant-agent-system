@@ -1,4 +1,4 @@
-# MAS — Multi-tenant Agent System (Phase 2)
+# MAS — Multi-tenant Agent System (Phase 3)
 
 Phase 0 built a **thin but complete end-to-end spine**: gateway → tenant auth →
 Temporal workflow → tool executor → Supabase → Langfuse. Phase 1 completed the
@@ -13,6 +13,13 @@ and `fetch_url`. With external content comes risk, so phase 2 also adds
 `fetch_url` against SSRF and the calculator against sandbox escape. See
 [Phase 2 — platform tools](#phase-2--platform-tools).
 
+Phase 3 adds **triggers**: until now every run started from a human POST. Now
+external systems can start runs through **inbound webhooks** (HMAC-signed,
+idempotent deliveries) and cron agents run on **schedules** (Temporal Schedules
+with overlap SKIP), with every run carrying its **trigger provenance**
+(`trigger_type` / `trigger_ref`). See [Phase 3 — triggers](#phase-3--triggers).
+With this phase the platform structure is complete.
+
 The agent core (durable workflow, approval gate, retry classification, prompt
 caching, Langfuse tracing) is **ported from the proven demo** in `../Demo`, not
 rebuilt.
@@ -20,15 +27,19 @@ rebuilt.
 ## Architecture
 
 ```
-            Authorization: Bearer <api_key>
-                     │  SHA-256 → tenants.api_key_hash lookup (enabled only)
-                     ▼
-┌────────────────────────────────────────────┐
-│  GATEWAY (Fastify, src/gateway)            │  POST /runs        GET /runs/:id
+  HUMAN / CLIENT              EXTERNAL SYSTEM                TEMPORAL SCHEDULE
+  Authorization:              POST /hooks/:tenant/:source    ('sched-<id>', cron,
+  Bearer <api_key>            X-MAS-Signature: sha256=HMAC    overlap SKIP)
+       │ SHA-256 → tenants.        │ raw-body HMAC versus         │ each fire starts
+       │ api_key_hash lookup       │ webhook_sources.secret;      │ scheduledRun (wrapper
+       │ (enabled only)            │ idempotent per delivery      │ workflow) → child
+       ▼                           ▼                              │ agentRun w/ fresh runId
+┌────────────────────────────────────────────┐                    │
+│  GATEWAY (Fastify, src/gateway)            │  POST /runs        │ GET /runs/:id
 │  tenantId (uuid) resolved HERE; the only   │  POST /runs/:id/approve|reject
-│  tenant identity downstream. Resolves the  │  GET /healthz
-│  agent_name → latest version (404-style    │
-│  400 if unknown); echoes agent_version     │
+│  tenant identity downstream. Resolves the  │  GET /healthz  /webhooks  /schedules
+│  agent_name → latest version (404-style    │  every run row carries trigger_type
+│  400 if unknown); echoes agent_version     │  ('api'|'webhook'|'schedule') + trigger_ref
 └──────┬──────────────────────────┬──────────┘
        │ insert run (queued)      │ start workflow {runId, tenantId, task, agentName}
        ▼                          ▼
@@ -274,6 +285,142 @@ runs will be excluded — not implemented now.)
   `?events_limit=<n>` (default 200, max 500) and returns `events_next_after` when
   more remain. Default behaviour is unchanged apart from the 200-event cap.
 
+## Phase 3 — triggers
+
+### The three trigger classes
+
+Every run now records how it started (`runs.trigger_type` + `trigger_ref`, shown
+as a badge in the console):
+
+| trigger | started by | path | trigger_ref |
+|---------|-----------|------|-------------|
+| `api` | a human/client with a tenant key | `POST /runs` | — |
+| `webhook` | an external system with a per-source HMAC secret | `POST /hooks/:tenantSlug/:sourceSlug` | the `webhook_deliveries.id` |
+| `schedule` | a Temporal Schedule firing on a cron | `scheduledRun` wrapper workflow | the `schedules.id` |
+
+All three converge on the SAME run pipeline: `POST /runs` and the webhook ingest
+share the gateway's `startRun` helper (resolve agent → run row `queued` → audit
+→ start `agentRun`); a schedule fire does the equivalent inside the
+`createScheduledRun` activity, reusing the same repos path. The `agentRun`
+workflow itself is untouched by this phase.
+
+### Webhooks — the HMAC contract for external integrators
+
+Register a source (tenant-key auth, console-usable): `POST /webhooks
+{slug, agent_name, description?}` → **201** with the source and a
+**server-generated 64-hex-char secret returned exactly once** (list endpoints
+never include it; only the ingest verify path reads it again). `GET /webhooks`
+lists sources; `DELETE /webhooks/:id` disables one (deliveries then 404).
+
+Deliveries (NO tenant key — the HMAC is the authentication):
+
+```
+POST /hooks/<tenantSlug>/<sourceSlug>
+Content-Type: application/json          (body cap: 256KB)
+X-MAS-Signature: sha256=<hex HMAC-SHA256(secret, raw request body)>
+X-MAS-Delivery: <your delivery id>      (optional but recommended)
+
+{"task": "…", …anything else…}          task is REQUIRED (400 without it)
+```
+
+- **Signature recipe** — HMAC-SHA256 over the **exact raw bytes** of the request
+  body, keyed with the source's secret, hex-encoded, prefixed `sha256=`. The
+  gateway verifies against the received bytes (never re-serialized JSON — key
+  order and whitespace do not matter to you, but the bytes you sign must be the
+  bytes you send) using a constant-time comparison. Bash example:
+  `SIG=$(printf %s "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -r | cut -d" " -f1)`.
+  The console shows a ready-made curl recipe when you create a source.
+- **Idempotency** — the delivery key is `X-MAS-Delivery` when present, else
+  SHA-256 of the raw body. The FIRST delivery with a given key wins
+  (`webhook_deliveries` unique on `(source_id, delivery_key)`); it is answered
+  **202 `{run_id, status:'accepted'}`**. A **replay** of the same key is answered
+  **200 `{status:'duplicate', run_id}`** with the SAME run — nothing starts
+  twice. Send a unique `X-MAS-Delivery` per logical event and retry freely.
+- **Failures** — bad/missing signature → **401 `{error:'invalid_signature'}`**
+  (ledgered as a `rejected` delivery); missing `task` → **400**; unknown
+  tenant slug, unknown source, and DISABLED source are all the **same 404**,
+  indistinguishable from each other. A rejected attempt does NOT burn its
+  delivery key: a later valid delivery with the same key reclaims it and
+  processes. Content types other than JSON are accepted (the raw bytes are what
+  the signature covers); a body that a parser stringifies instead of leaving raw
+  is refused **415** rather than silently mis-verified.
+- The triggered agent is the one registered on the source (`agent_name`), not
+  anything in the body; the run is audited as `webhook:<sourceSlug>`.
+
+**What the 404s do and do not hide.** Unknown tenant, unknown source, and
+disabled source are indistinguishable from each other, so a prober cannot tell
+*which* of those three a miss was. But a valid, enabled endpoint with a *bad
+signature* returns 401, not 404 — so the existence of a `tenant/source` pair is
+observable to someone who already has (or guesses) its URL, exactly as with
+GitHub/Stripe webhooks. The receiver URL is not treated as a secret; the secret,
+the idempotency ledger, and cross-tenant run isolation are. Two related edges are
+consequences of the deliberately-deferred rate limiting (see "deliberately NOT
+here yet"): the tenant-vs-source lookups are sequential, so response *timing* can
+distinguish a real tenant slug from an unknown one; and every failed-signature
+attempt writes one `rejected` ledger row keyed by the caller-supplied
+`X-MAS-Delivery`, so an unauthenticated flood can grow a source's ledger. Both
+are bounded only by per-source rate limits, which arrive with the phase-4
+hardening.
+
+### Schedules — cron agents on Temporal Schedules
+
+`POST /schedules {name, agent_name, task_template, cron, timezone?}` (tenant-key
+auth) creates a DB row and a **Temporal Schedule** (`sched-<row id>`) whose
+action starts the thin `scheduledRun` wrapper workflow. Also: `GET /schedules`,
+`POST /schedules/:id/pause`, `POST /schedules/:id/resume`, `DELETE
+/schedules/:id` (delete removes the Temporal schedule too, tolerating
+already-gone). All ops are audited.
+
+- **Each fire is a real run**: `scheduledRun` generates a fresh runId with
+  Temporal's deterministic `uuid4()`, calls the `createScheduledRun` activity
+  (run row with `trigger_type 'schedule'`, `trigger_ref` the schedule id — the
+  same repos path the gateway uses), then executes the UNCHANGED `agentRun` as
+  a **child workflow** under the usual `run-<runId>` id — so scheduled runs
+  stream, gate, and audit in the console exactly like API runs.
+- **Overlap = SKIP**: the Temporal Schedule is created with
+  `ScheduleOverlapPolicy.SKIP`. The wrapper stays open while its child runs, so
+  a fire that lands while the previous run is still going is skipped — a slow
+  run never stacks a second one.
+- **`task_template`** supports one substitution: `{{scheduled_time}}` → the
+  fire's scheduled ISO time (from the `TemporalScheduledStartTime` search
+  attribute Temporal stamps on schedule-started workflows; a tiny activity is
+  the fallback clock, keeping the workflow deterministic).
+- **`cron` + `timezone`** — cron is validated by Temporal itself at create time
+  (invalid → 400 `invalid_cron`); timezone is any valid IANA name (default
+  `Asia/Riyadh`).
+- **Disabled tenant = no fires**: `tenants.enabled` is the platform kill switch.
+  The API and webhook paths re-check it per request; a schedule fire has no
+  request to authenticate, so `createScheduledRun` consults it explicitly and
+  **skips the fire without creating a run or calling the model** when the tenant
+  is disabled (the wrapper completes cleanly, the Temporal schedule keeps
+  existing but produces nothing).
+- **Create is all-or-nothing**: the DB row and the Temporal Schedule are created
+  together; if the Temporal create fails — even client-side *after* the server
+  committed it — the gateway rolls back BOTH (deleting the possibly-created
+  Temporal schedule, tolerating already-gone), so a schedule can never be left
+  firing with no row to stop it.
+
+### Webhook secrets at rest (deliberate caveat)
+
+HMAC verification needs the raw secret server-side, so `webhook_sources.secret`
+is stored **plaintext** in local-dev Postgres. Mitigations today are handling
+ones: generated server-side, returned exactly once, never listed, read only by
+the dedicated verify path. Moving secrets into a real credential vault
+(encrypted at rest, scoped access) is **phase-4 hardening**, together with the
+per-tenant host-tool credentials that need the same treatment.
+
+### Phase-3 carry-over fixes (from the phase-2 review)
+
+- **SSRF IPv6 literals** — `URL.hostname` returns v6 literals WITH brackets
+  (`[::1]`), which made `dns.lookup` throw ENOTFOUND instead of the guard
+  classifying the address. The guard now strips the brackets and classifies any
+  bare IP literal DIRECTLY against the range rules (no DNS lookup at all — also
+  removes a needless lookup for v4 literals). `http://[::1]/`, `http://[fd00::1]/`,
+  `http://[fe80::1]/` are clean structured refusals; public v6 literals pass.
+- **createAgentVersion race** — two concurrent saves of the same agent could
+  both read latest=N and both insert N+1; the loser now retries the
+  read-latest+insert on the unique violation (max 3 attempts) and lands on N+2.
+
 ## Setup from zero
 
 Prereqs: Node 20+, Docker Desktop (running), [Temporal CLI](https://docs.temporal.io/cli),
@@ -336,23 +483,31 @@ agent, run it, and watch it work, without touching curl.
   tool call + result, a **TAINTED** badge when it ingests web content, and — the
   headline — the **approval gate** that halts the run and shows the exact
   proposed call for you to **approve or reject**.
+- **Triggers** (phase 3) — register inbound **webhooks** (the one-time secret is
+  displayed with a copyable, correctly-signed curl example) and manage
+  **schedules** (create with cron presets — hourly / daily 08:00 / weekly Mon
+  08:00 — pause, resume, delete).
 - **History** — every run this tenant has started; open one to replay its trace.
+  Each run (list + live header) carries its trigger badge: `api`, `webhook`, or
+  `schedule`.
 
 Backed by additive, tenant-scoped endpoints (`/me`, `/tools`, `/agents`,
-`/runs`, and an SSE `/runs/:id/stream`); the run/approval path and the workflow
-are unchanged. The console consumes the SSE stream with `fetch()` (not
-`EventSource`) so it can send the `Bearer` header; the gateway tails the run by
-polling Supabase and closes the stream at a terminal state.
+`/runs`, `/webhooks`, `/schedules`, and an SSE `/runs/:id/stream`); the
+run/approval path and the workflow are unchanged. The console consumes the SSE
+stream with `fetch()` (not `EventSource`) so it can send the `Bearer` header;
+the gateway tails the run by polling Supabase and closes the stream at a
+terminal state.
 
 ## Tests
 
-Two suites, plus the typecheck:
+Three suites, plus the typecheck:
 
 ```powershell
-npm run typecheck     # npx tsc --noEmit
-npm run test:tools    # executor-level tool tests — needs Supabase + Node only
-npm run test:console  # console JSON API (/me, /tools, /agents, /runs) — needs the gateway
-npm run e2e           # full platform end-to-end — needs infra + worker + gateway
+npm run typecheck      # npx tsc --noEmit
+npm run test:tools     # executor-level tool tests — needs Supabase + Node only
+npm run test:console   # console JSON API (/me, /tools, /agents, /runs) — needs the gateway
+npm run test:webhooks  # webhook ingest: HMAC, idempotency, 404s — needs gateway (worker optional)
+npm run e2e            # full platform end-to-end — needs infra + worker + gateway
 ```
 
 ### `npm run test:tools` — executor-level tool tests
@@ -372,6 +527,22 @@ outbound network for a couple of cases (which SKIP cleanly when offline / when
 - **budgets** — a web-group call over budget is `denied_budget`; denied/error
   rows do NOT consume budget (only `ok` does).
 - **structured errors** — unknown timezone, oversized expression, no-key search.
+- **IPv6 SSRF literals** (phase 3) — `http://[::1]/`, `http://[fd00::1]/`, and
+  `http://[fe80::1]/` are clean structured refusals (never throws), and the
+  guard passes a public v6 literal without any DNS lookup.
+
+### `npm run test:webhooks` — the webhook trigger suite
+
+`scripts/test-webhooks.ts` drives the ingest route against the running gateway
+(no worker needed — a webhook run is created `queued` either way; the single
+run-COMPLETION check probes for a worker and SKIPs without one): valid
+signature → 202 + `accepted` ledger row + a `trigger_type 'webhook'` run;
+replay (same `X-MAS-Delivery`) → 200 `duplicate` with the SAME run and no
+second row; bad/missing/short signature → 401 + `rejected` row + no run;
+unknown tenant / unknown source / disabled source → three byte-identical 404s;
+missing `task` → 400 (and a corrected retry with the same key reclaims it);
+a body with unusual spacing/key order verifies (HMAC over the exact bytes);
+acme's source under gulf's tenant path → 404 even with the real secret.
 
 ### `npm run e2e` — the platform exit test
 
@@ -388,18 +559,29 @@ now-latest **v2** and the version-pinning test inserts **v3** — and adds phase
    flagged `tainted`; the pending approval and `GET /runs/:id` both surface it;
    rejecting the launch completes gracefully.
 3. **Events pagination** — `events_after` / `events_limit` / `events_next_after`.
+4. **Schedules** (phase 3) — an every-minute schedule fires within ~90s and
+   produces a COMPLETED run carrying `trigger_type 'schedule'` + `trigger_ref`;
+   the Temporal schedule describes with overlap policy SKIP; pausing stops
+   fires for a ~70s watch; deleting removes the row AND the Temporal schedule;
+   `GET /runs` rows carry trigger badges (`api` for the earlier runs). Adds
+   ~3 minutes of wall-clock — set `E2E_SCHEDULES=0` to skip (default ON).
 
 (SSRF, calculator sandboxing, and budgets are covered infra-lightly by
-`test:tools`; the taint run also exercises `fetch_url`'s run-level effect.)
+`test:tools`; webhook ingest by `test:webhooks`; the taint run also exercises
+`fetch_url`'s run-level effect.)
 
 ## Repo layout
 
 ```
 src/
-  gateway/server.ts      Fastify: auth → tenantId → routes (runs/approvals + console API + SSE)
-  workflows/agentRun.ts  deterministic durable loop; control state only
+  gateway/server.ts      Fastify: auth → tenantId → routes (runs/approvals + console API + SSE
+                         + webhooks mgmt + HMAC ingest /hooks/:tenant/:source + schedules)
+  workflows/agentRun.ts  deterministic durable loop; control state only (UNCHANGED in phase 3)
+  workflows/scheduledRun.ts  thin per-fire wrapper: fresh runId → run row → agentRun as CHILD
+  workflows/index.ts     workflow registry the worker bundles (agentRun + scheduledRun)
   workflows/signals.ts   approvalDecision signal (targets a tool_use_id), getState query
-  activities.ts          ALL side effects: agent version, model, tools, persistence, tracing
+  activities.ts          ALL side effects: agent version, model, tools, persistence, tracing,
+                         createScheduledRun (run row per schedule fire)
   agent/loop.ts          one Claude turn ({model, systemPrompt, tools, messages}) + tool-schema builder
   tools/contracts/       pure tool metadata: schema + risk + category + budget/taint flags
                          (host: list_products/…; platform: datetime/calculator/web_search/fetch_url)
@@ -414,31 +596,37 @@ src/
 scripts/
   seed-tenants.ts        seed acme-energy + gulf-fuels, print keys once
   seed-agents.ts         seed the global 'supplier-assistant' agent (v1 host, v2 +platform+budget)
-  e2e-spine.ts           the platform exit test (phases 0-2)
+  e2e-spine.ts           the platform exit test (phases 0-3, incl. schedules)
   test-tools.ts          executor-level tool tests (runToolCall, no Temporal)
   test-console-api.ts    console JSON API tests (/me, /tools, /agents, /runs)
+  test-webhooks.ts       webhook ingest tests (HMAC, idempotency, 404-indistinguishability)
   infra-up/down.ps1, start-temporal.ps1
 public/console.html      the single-page console served at GET /console
 infra/searxng/           SearXNG docker-compose + settings.yml (the web_search backend)
 supabase/migrations/     phase-0 (tenants/runs/events) + phase-1 (agents, agent_versions, messages,
-                         tool_calls, approvals, audit_log) + phase-2 (agent_versions.tool_budgets, runs.tainted)
+                         tool_calls, approvals, audit_log) + phase-2 (agent_versions.tool_budgets,
+                         runs.tainted) + phase-3 (webhook_sources, webhook_deliveries, schedules,
+                         runs.trigger_type/trigger_ref)
 ```
 
 ## What is deliberately NOT here yet
 
-Phases 3+, not oversights:
+Phase 4+, not oversights:
 
-- **No webhooks or Temporal Schedules** — runs start via `POST /runs` only, and
-  approvals arrive via the API only.
+- **No credential vault** — webhook secrets are plaintext at rest (see the
+  phase-3 caveat), and real host tools (a supplier ERP, a payments API) will
+  need per-tenant credentials stored encrypted and injected outside the
+  workflow. This is the headline phase-4 hardening item.
+- **No MCP server / external agent surface** — the agent is driven internally;
+  exposing tools or agents over MCP (e.g. for the portal) is later.
 - **No memory / vector tools** — an agent has no cross-run memory or retrieval;
   each run starts fresh from its task.
-- **No credential vault** — platform tools need no per-tenant secrets (SearXNG
-  is keyless and platform-wide); real host tools (a supplier ERP, a payments
-  API) will need per-tenant credentials stored and injected outside the workflow.
-- **No MCP server / external agent surface** — the agent is driven internally;
-  exposing tools or agents over MCP is later.
-- **No auto-approval tiers** — every gated tool still requires a human; tainted
-  runs are the groundwork (they will be excluded from auto-approval when it lands).
+- **No auto-approval tiers** — every gated tool still requires a human,
+  regardless of trigger (a schedule- or webhook-triggered run BLOCKS on its
+  approval gate until someone decides); tainted runs are the groundwork (they
+  will be excluded from auto-approval when it lands).
+- **No outbound notification channels** — nothing pings a human when a gated
+  run is waiting; the console/API must be polled.
 - **No per-tenant rate limits, quotas, key rotation API, or admin surface** —
   tenant/agent administration is the seed scripts.
 - **RLS policies for end-user access** — tables are service_role-only today;

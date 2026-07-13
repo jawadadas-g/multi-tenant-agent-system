@@ -8,10 +8,12 @@
  * non-http(s) scheme is refused with a STRUCTURED error (not a throw) so the
  * model gets a clear signal instead of the run crashing.
  *
- * Because dns.lookup() returns the literal for an IP-literal host, a bare
- * private IP (http://169.254.169.254/...) is caught by the exact same address
- * check as a hostname that resolves privately (http://internal.example/...).
- * The caller re-runs this check on EVERY redirect hop.
+ * A bare IP literal (http://169.254.169.254/..., http://[::1]/...) is
+ * classified DIRECTLY against the same range rules — no DNS lookup at all
+ * (v6 literals arrive from URL.hostname wearing brackets, which dns.lookup
+ * cannot resolve; see assertPublicHttpUrl) — while a hostname is resolved and
+ * every resolved address checked (http://internal.example/...). The caller
+ * re-runs this check on EVERY redirect hop.
  *
  * KNOWN LIMITATION (acceptable for this phase): we resolve-then-fetch by
  * hostname, so a determined DNS-rebinding attacker could return a public address
@@ -21,6 +23,7 @@
  * bar.
  */
 import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 
 export interface UrlCheckResult {
   ok: boolean;
@@ -45,6 +48,31 @@ function ipv4IsBlocked(addr: string): boolean {
   return false;
 }
 
+/**
+ * Extract the embedded IPv4 of an IPv4-mapped / IPv4-compatible IPv6 address,
+ * in DOTTED form, or null if there is none. Handles BOTH textual forms:
+ *   - dotted tail   ::ffff:1.2.3.4 / ::1.2.3.4   (what dns.lookup may return)
+ *   - hextet pair   ::ffff:HHHH:HHHH             (what WHATWG `new URL()`
+ *                                                 NORMALISES a mapped literal to,
+ *                                                 e.g. [::ffff:127.0.0.1] ->
+ *                                                 "::ffff:7f00:1")
+ * The hextet form is the critical one: without it, a mapped literal such as
+ * http://[::ffff:169.254.169.254]/ arrives as "::ffff:a9fe:a9fe", matches none
+ * of the v6 range rules, and would sail through the guard onto the embedded
+ * IPv4 target (loopback / cloud metadata / RFC1918) on any dual-stack host.
+ */
+function embeddedIpv4(a: string): string | null {
+  const dotted = a.match(/(?:^|:)((?:\d{1,3}\.){3}\d{1,3})$/);
+  if (dotted) return dotted[1];
+  const hex = a.match(/^::(?:ffff:)?([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (hex) {
+    const hi = parseInt(hex[1], 16);
+    const lo = parseInt(hex[2], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  return null;
+}
+
 /** IPv6 private/reserved ranges: ::1 (loopback), :: (unspecified), fc00::/7
  *  (unique-local), fe80::/10 (link-local), and any IPv4-mapped/compat address
  *  (delegated to the IPv4 check). */
@@ -53,13 +81,13 @@ function ipv6IsBlocked(addr: string): boolean {
   const zone = a.indexOf('%');
   if (zone >= 0) a = a.slice(0, zone); // strip scope id (fe80::1%eth0)
 
-  // IPv4-mapped (::ffff:1.2.3.4) or IPv4-compatible (::1.2.3.4) -> reuse v4 rules.
-  const v4 = a.match(/(?:^|:)((?:\d{1,3}\.){3}\d{1,3})$/);
-  if (v4) return ipv4IsBlocked(v4[1]);
+  // IPv4-mapped/compatible (dotted OR hex-normalised) -> reuse the v4 rules.
+  const v4 = embeddedIpv4(a);
+  if (v4) return ipv4IsBlocked(v4);
 
   if (a === '::1') return true; // loopback
   if (a === '::') return true; // unspecified
-  if (a === 'fc00' || a.startsWith('fc') || a.startsWith('fd')) return true; // fc00::/7
+  if (a.startsWith('fc') || a.startsWith('fd')) return true; // fc00::/7
   // fe80::/10 -> fe80..febf -> hextet prefixes fe8/fe9/fea/feb
   if (/^fe[89ab]/.test(a)) return true;
   return false;
@@ -73,8 +101,8 @@ function isLoopbackAddress(address: string, family: number): boolean {
   if (family === 6) {
     const a = address.toLowerCase();
     if (a === '::1') return true;
-    const v4 = a.match(/(?:^|:)((?:\d{1,3}\.){3}\d{1,3})$/);
-    return v4 ? v4[1].startsWith('127.') : false;
+    const v4 = embeddedIpv4(a);
+    return v4 ? v4.startsWith('127.') : false;
   }
   return address.startsWith('127.');
 }
@@ -96,9 +124,32 @@ export async function assertPublicHttpUrl(rawUrl: string, gatewayPort: number): 
     return { ok: false, error: `Only http and https URLs are allowed (got "${u.protocol}").` };
   }
 
-  const host = u.hostname.toLowerCase();
+  // URL.hostname returns IPv6 literals WITH their brackets ("[::1]"). Strip
+  // them before any classification: the bracketed form is not a valid input to
+  // dns.lookup (it throws ENOTFOUND, which reads as a network error instead of
+  // the guard refusing the address) nor to net.isIP.
+  let host = u.hostname.toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+
   if (host === 'localhost' || host.endsWith('.localhost')) {
     return { ok: false, error: `Refusing to fetch "${host}": localhost is not allowed.` };
+  }
+
+  const port = u.port ? Number(u.port) : u.protocol === 'https:' ? 443 : 80;
+
+  // IP-LITERAL FAST PATH: a bare v4/v6 literal needs no DNS resolution — apply
+  // the exact same range rules to it DIRECTLY. (This also fixes v6 literals,
+  // which previously reached dns.lookup in bracketed form and threw instead of
+  // being classified, and removes a needless lookup for v4 literals.)
+  const literalFamily = isIP(host);
+  if (literalFamily !== 0) {
+    if (isLoopbackAddress(host, literalFamily) && port === gatewayPort) {
+      return { ok: false, error: `Refusing to fetch the platform gateway on port ${gatewayPort}.` };
+    }
+    if (isBlockedAddress(host, literalFamily)) {
+      return { ok: false, error: `Refusing to fetch "${host}": it is a private or reserved address.` };
+    }
+    return { ok: true };
   }
 
   const addresses = await lookup(host, { all: true }); // throws on resolution failure
@@ -106,7 +157,6 @@ export async function assertPublicHttpUrl(rawUrl: string, gatewayPort: number): 
     return { ok: false, error: `Could not resolve host "${host}".` };
   }
 
-  const port = u.port ? Number(u.port) : u.protocol === 'https:' ? 443 : 80;
   for (const { address, family } of addresses) {
     // Block the platform's own gateway on loopback, regardless (belt-and-braces:
     // loopback is already blocked below, but this states the intent explicitly).

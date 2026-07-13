@@ -22,6 +22,7 @@ import crypto from 'node:crypto';
 import { CONFIG } from '../src/config';
 import { getServiceClient } from '../src/db/client';
 import { runToolCall } from '../src/tools/executor';
+import { assertPublicHttpUrl } from '../src/tools/impl/platform/ssrf';
 import type { ExecuteToolInput, ExecuteToolResult } from '../src/shared/types';
 
 const db = getServiceClient();
@@ -345,6 +346,57 @@ async function main(): Promise<void> {
           !!parse(res.content)?.error && !res.content.includes('EXTERNAL CONTENT'),
           `${url} -> ${parse(res.content)?.error?.slice(0, 90) ?? res.content.slice(0, 90)}`,
         );
+      }
+
+      // IPv6 LITERALS (phase-3 fix): URL.hostname returns them WITH brackets
+      // ("[::1]"), which used to reach dns.lookup and THROW (ENOTFOUND) instead
+      // of being classified. They must now be clean structured refusals — no
+      // throw, no fetch, no DNS.
+      for (const [label, url] of [
+        ['IPv6 loopback ([::1])', 'http://[::1]/'],
+        ['IPv6 unique-local ([fd00::1])', 'http://[fd00::1]/'],
+        ['IPv6 link-local ([fe80::1])', 'http://[fe80::1]/'],
+      ] as const) {
+        try {
+          const res = await runTool(fx, run, 'fetch_url', { url });
+          check(
+            `fetch_url refuses ${label} with a structured error (not a throw)`,
+            !!parse(res.content)?.error && !res.content.includes('EXTERNAL CONTENT'),
+            `${url} -> ${parse(res.content)?.error?.slice(0, 90) ?? res.content.slice(0, 90)}`,
+          );
+        } catch (e) {
+          check(`fetch_url refuses ${label} with a structured error (not a throw)`, false,
+            `threw: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+      // IPv4-MAPPED IPv6 literals: new URL() normalises these to hex
+      // (`[::ffff:169.254.169.254]` -> `::ffff:a9fe:a9fe`), so a classifier that
+      // only extracts the dotted-decimal embedded v4 would let them sail through
+      // onto loopback / cloud-metadata / RFC1918 on a dual-stack host. They MUST
+      // be blocked. Asserted against the guard directly (the exact classifier),
+      // so no dual-stack connectivity is needed.
+      for (const [label, url] of [
+        ['mapped loopback ([::ffff:127.0.0.1])', 'http://[::ffff:127.0.0.1]/'],
+        ['mapped cloud metadata ([::ffff:169.254.169.254])', 'http://[::ffff:169.254.169.254]/latest/meta-data'],
+        ['mapped RFC1918 ([::ffff:10.0.0.5])', 'http://[::ffff:10.0.0.5]/'],
+        ['mapped RFC1918 ([::ffff:192.168.1.1])', 'http://[::ffff:192.168.1.1]/'],
+      ] as const) {
+        const guard = await assertPublicHttpUrl(url, CONFIG.gatewayPort);
+        check(`the SSRF guard blocks an IPv4-mapped IPv6 literal: ${label}`, guard.ok === false, guard.error ?? '(allowed!)');
+      }
+      // The gateway-port loopback rule must also hold for the mapped form.
+      {
+        const guard = await assertPublicHttpUrl(`http://[::ffff:127.0.0.1]:${CONFIG.gatewayPort}/`, CONFIG.gatewayPort);
+        check('the SSRF guard blocks the gateway port via a mapped-IPv6 loopback literal', guard.ok === false, guard.error ?? '(allowed!)');
+      }
+
+      // A PUBLIC IPv6 literal must pass the guard (classified directly, no DNS
+      // lookup). Asserted against the guard itself so the suite does not
+      // depend on this machine having IPv6 connectivity.
+      {
+        const guard = await assertPublicHttpUrl('http://[2606:4700:4700::1111]/', CONFIG.gatewayPort);
+        check('the SSRF guard passes a public IPv6 literal ([2606:4700:4700::1111])',
+          guard.ok === true, guard.error ?? 'ok');
       }
 
       // A hostname that publicly RESOLVES to a private address (localtest.me ->

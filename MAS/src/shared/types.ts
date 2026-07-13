@@ -131,6 +131,12 @@ export type RunStatus =
   | 'capped'
   | 'failed';
 
+/** How a run started (phase 3, `runs.trigger_type`):
+ *  api      — a human POST /runs (the only trigger before phase 3)
+ *  webhook  — an external system delivered to POST /hooks/:tenant/:source
+ *  schedule — a Temporal Schedule fired the scheduledRun wrapper workflow */
+export type RunTriggerType = 'api' | 'webhook' | 'schedule';
+
 /** Event taxonomy for the events table (the human-readable AUDIT stream —
  *  distinct from the canonical `messages` the model consumes). */
 export type RunEventType =
@@ -162,6 +168,25 @@ export interface AgentRunInput {
    *  version inserted between the gateway's resolve and the workflow's start
    *  would otherwise let the pinned run diverge from the echoed response. */
   agentVersionId: string;
+}
+
+/**
+ * Input to the `scheduledRun` WRAPPER workflow (phase 3) — the action a
+ * Temporal Schedule starts on every fire. Deliberately does NOT carry a runId:
+ * each fire must be its own fresh run, so the wrapper generates the id
+ * deterministically (Temporal's uuid4()) and composes the unchanged agentRun
+ * workflow as a CHILD under workflowId 'run-<runId>'.
+ */
+export interface ScheduledRunInput {
+  /** The schedules.id row this Temporal Schedule mirrors (becomes the run's
+   *  trigger_ref). */
+  scheduleDbId: string;
+  tenantId: string;
+  tenantSlug: string;
+  agentName: string;
+  /** The task text for each fire. Supports ONE substitution:
+   *  {{scheduled_time}} -> the fire's scheduled ISO time. */
+  taskTemplate: string;
 }
 
 // ---- Agent version resolution ----
@@ -303,6 +328,34 @@ export interface PersistRunEndInput {
   error?: string;
   /** Seq for the terminal status event row. */
   seq: number;
+}
+
+// ---- Scheduled-run payloads (phase 3) ----
+
+/** Input to the createScheduledRun activity: create the run row for one
+ *  schedule fire (trigger_type 'schedule', trigger_ref the schedules.id) and
+ *  resolve the agent to its latest version, exactly like the gateway does for
+ *  POST /runs. runId/workflowId are workflow-deterministic (uuid4()-derived),
+ *  so the idempotent run insert survives activity retries. */
+export interface CreateScheduledRunInput {
+  runId: string;
+  workflowId: string;
+  tenantId: string;
+  tenantSlug: string;
+  agentName: string;
+  task: string;
+  scheduleDbId: string;
+}
+
+/** What createScheduledRun returns to the scheduledRun workflow. When `skipped`
+ *  is true the fire was intentionally not started (the tenant is disabled — the
+ *  platform kill switch) and NO run row was created; the wrapper returns without
+ *  executing the child. Otherwise `agentVersionId` is the resolved version id to
+ *  pin the child agentRun to (same race-closing pattern as the gateway passing
+ *  agentVersionId into the workflow input). */
+export interface CreateScheduledRunResult {
+  skipped: boolean;
+  agentVersionId: string | null;
 }
 
 // ---- Message persistence payloads (phase 1) ----

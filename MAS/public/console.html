@@ -145,6 +145,14 @@
   .badge.platform { color: var(--tool); border-color: color-mix(in srgb, var(--tool) 40%, transparent); }
   .badge.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
   .badge.error, .badge.denied { color: var(--error); border-color: color-mix(in srgb, var(--error) 45%, transparent); }
+  /* trigger provenance (phase 3): api = neutral, webhook = periwinkle, schedule = teal */
+  .badge.trig-api { color: var(--muted); }
+  .badge.trig-webhook { color: var(--tool); border-color: color-mix(in srgb, var(--tool) 45%, transparent); }
+  .badge.trig-schedule { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
+  .presets { display: flex; gap: 6px; margin-top: 7px; flex-wrap: wrap; }
+  .presets button { all: unset; cursor: pointer; font-family: var(--mono); font-size: 11.5px; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--line); color: var(--muted); }
+  .presets button:hover { color: var(--ink); border-color: var(--accent); }
+  .presets button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
   /* ---- Agent + run list rows ---- */
   .listrow {
@@ -286,6 +294,7 @@
       <nav class="nav" id="nav">
         <button data-view="run" class="active">Run <span class="k">a run</span></button>
         <button data-view="build">Build <span class="k">an agent</span></button>
+        <button data-view="triggers">Triggers <span class="k">hooks · cron</span></button>
         <button data-view="history">History <span class="k">past runs</span></button>
       </nav>
       <div class="who">
@@ -342,6 +351,61 @@
             <label class="field"><span class="lab">Max iterations</span><input type="number" id="b-maxiter" min="1" max="50" step="1" placeholder="10" /></label>
           </div>
           <button class="btn" id="b-save">Save agent</button>
+        </div>
+      </section>
+
+      <!-- TRIGGERS -->
+      <section id="view-triggers" class="hidden">
+        <div class="view-head">
+          <div class="eyebrow">Automate</div>
+          <h2>Triggers</h2>
+          <p>Start runs without a human at the keyboard. Inbound webhooks let an external system trigger an agent (each delivery HMAC-signed and idempotent); schedules run an agent on a cron via Temporal Schedules.</p>
+        </div>
+
+        <div class="panel">
+          <div class="phead"><span class="eyebrow">Inbound webhooks</span></div>
+          <div class="row2">
+            <label class="field">
+              <span class="lab">Slug <span class="hint">— the public path: POST /hooks/&lt;tenant&gt;/&lt;slug&gt;</span></span>
+              <input type="text" id="wh-slug" placeholder="order-events" autocomplete="off" spellcheck="false" />
+            </label>
+            <label class="field"><span class="lab">Agent to trigger</span><select id="wh-agent"></select></label>
+          </div>
+          <label class="field">
+            <span class="lab">Description <span class="hint">— optional</span></span>
+            <input type="text" id="wh-desc" placeholder="Order events from the ERP" autocomplete="off" />
+          </label>
+          <button class="btn" id="wh-create">Create webhook</button>
+          <div id="wh-secret"></div>
+          <div id="wh-list" style="margin-top:16px"></div>
+        </div>
+
+        <div class="panel">
+          <div class="phead"><span class="eyebrow">Schedules</span></div>
+          <div class="row2">
+            <label class="field"><span class="lab">Name</span><input type="text" id="sc-name" placeholder="morning-brief" autocomplete="off" spellcheck="false" /></label>
+            <label class="field"><span class="lab">Agent to run</span><select id="sc-agent"></select></label>
+          </div>
+          <label class="field">
+            <span class="lab">Task template <span class="hint">— {{scheduled_time}} is substituted with each fire's ISO time</span></span>
+            <textarea id="sc-task" placeholder="It is {{scheduled_time}}. Review my product performance and summarise anything that needs attention."></textarea>
+          </label>
+          <div class="row2">
+            <div>
+              <label class="field" style="margin-bottom:0">
+                <span class="lab">Cron</span>
+                <input type="text" id="sc-cron" placeholder="0 8 * * *" autocomplete="off" spellcheck="false" />
+              </label>
+              <div class="presets">
+                <button data-cron="0 * * * *">hourly</button>
+                <button data-cron="0 8 * * *">daily 08:00</button>
+                <button data-cron="0 8 * * 1">weekly Mon 08:00</button>
+              </div>
+            </div>
+            <label class="field"><span class="lab">Timezone <span class="hint">— IANA</span></span><input type="text" id="sc-tz" value="Asia/Riyadh" autocomplete="off" spellcheck="false" /></label>
+          </div>
+          <button class="btn" id="sc-create" style="margin-top:8px">Create schedule</button>
+          <div id="sc-list" style="margin-top:16px"></div>
         </div>
       </section>
 
@@ -605,6 +669,7 @@ function renderLive(note) {
   html += '<div class="runhead">';
   html += '<span class="status ' + statusCls + '"><span class="dot"></span>' + esc(run.status) + '</span>';
   html += '<span class="eyebrow">agent · ' + esc(run.agent_name || '') + '</span>';
+  if (run.trigger_type) html += '<span class="badge trig-' + esc(run.trigger_type) + '">' + esc(run.trigger_type) + '</span>';
   if (run.tainted) html += '<span class="badge taint">tainted</span>';
   if (note) html += '<span style="color:var(--error);font-size:12px">' + esc(note) + '</span>';
   html += '</div>';
@@ -667,6 +732,130 @@ async function decide(toolUseId, approved) {
   else toast((r.json && r.json.error) || 'Decision failed.', true);
 }
 
+/* ---------------- TRIGGERS view ---------------- */
+function fillAgentSelect(sel) {
+  sel.innerHTML = S.agents.length
+    ? S.agents.map(a => '<option value="' + esc(a.name) + '">' + esc(a.name) + ' [' + a.scope + ']</option>').join('')
+    : '<option value="">No agents — build one first</option>';
+}
+async function loadTriggers() {
+  fillAgentSelect(document.getElementById('wh-agent'));
+  fillAgentSelect(document.getElementById('sc-agent'));
+  await Promise.all([loadWebhooks(), loadSchedules()]);
+}
+async function loadWebhooks() {
+  const r = await api('GET', '/webhooks');
+  const list = (r.json && r.json.webhooks) || [];
+  const el = document.getElementById('wh-list');
+  if (!list.length) { el.innerHTML = '<div class="empty">No webhooks yet — create one above.</div>'; return; }
+  el.innerHTML = list.map(w => (
+    '<div class="listrow">' +
+    '<div><div class="title mono">' + esc(w.slug) + '</div>' +
+    '<div class="sub">' + esc(w.agent_name) + ' · POST ' + esc(w.url_path) + (w.description ? ' · ' + esc(w.description) : '') + '</div></div>' +
+    '<div class="rt">' + (w.enabled
+      ? '<span class="badge ok">enabled</span><button class="btn danger" style="padding:5px 12px;font-size:12px" data-wh-del="' + esc(w.id) + '">Disable</button>'
+      : '<span class="badge denied">disabled</span>') + '</div></div>'
+  )).join('');
+  el.querySelectorAll('[data-wh-del]').forEach(b => b.onclick = async () => {
+    const r2 = await api('DELETE', '/webhooks/' + b.getAttribute('data-wh-del'));
+    if (r2.status === 200) { toast('Webhook disabled — deliveries to it now 404.'); loadWebhooks(); }
+    else toast((r2.json && r2.json.error) || 'Could not disable the webhook.', true);
+  });
+}
+async function createWebhook() {
+  const slug = document.getElementById('wh-slug').value.trim();
+  const agent_name = document.getElementById('wh-agent').value;
+  const description = document.getElementById('wh-desc').value.trim();
+  if (!slug) return toast('Give the webhook a slug.', true);
+  if (!agent_name) return toast('Pick an agent.', true);
+  const btn = document.getElementById('wh-create'); btn.disabled = true;
+  try {
+    const body = { slug, agent_name };
+    if (description) body.description = description;
+    const r = await api('POST', '/webhooks', body);
+    if (r.status === 201) {
+      document.getElementById('wh-slug').value = ''; document.getElementById('wh-desc').value = '';
+      renderWebhookSecret(r.json);
+      loadWebhooks();
+    } else {
+      toast((r.json && (r.json.detail || r.json.error)) || 'Could not create the webhook.', true);
+    }
+  } finally { btn.disabled = false; }
+}
+// The one and only time the secret is visible — shown with a copyable curl
+// recipe (HMAC-SHA256 over the exact raw body) the external system can adapt.
+function renderWebhookSecret(w) {
+  const url = location.origin + w.url_path;
+  const curl = [
+    'BODY=\'{"task":"Summarize the incoming order"}\'',
+    'SIG=$(printf %s "$BODY" | openssl dgst -sha256 -hmac \'' + w.secret + '\' -r | cut -d" " -f1)',
+    'curl -X POST \'' + url + '\' \\',
+    '  -H "X-MAS-Signature: sha256=$SIG" \\',
+    '  -H "X-MAS-Delivery: delivery-001" \\',
+    '  -H "Content-Type: application/json" \\',
+    '  --data-raw "$BODY"',
+  ].join('\n');
+  document.getElementById('wh-secret').innerHTML =
+    '<div class="gate" style="margin-top:16px"><div class="ghead"><span class="badge gated">secret</span><h3>Copy this secret now</h3></div>' +
+    '<p class="lede">' + esc(w.warning || 'It will not be shown again.') + ' Sign each delivery with HMAC-SHA256 over the exact raw request body.</p>' +
+    '<div class="io mono">' + esc(w.secret) + '</div>' +
+    '<div class="eyebrow" style="margin:12px 0 4px">Example delivery (bash + openssl — adapt to your sender)</div>' +
+    '<div class="io">' + esc(curl) + '</div>' +
+    '<div style="margin-top:12px"><button class="btn ghost" id="wh-secret-done">I saved it — dismiss</button></div></div>';
+  document.getElementById('wh-secret-done').onclick = () => { document.getElementById('wh-secret').innerHTML = ''; };
+}
+async function loadSchedules() {
+  const r = await api('GET', '/schedules');
+  const list = (r.json && r.json.schedules) || [];
+  const el = document.getElementById('sc-list');
+  if (!list.length) { el.innerHTML = '<div class="empty">No schedules yet — create one above.</div>'; return; }
+  el.innerHTML = list.map(s => (
+    '<div class="listrow">' +
+    '<div><div class="title">' + esc(s.name) + '</div>' +
+    '<div class="sub">' + esc(s.agent_name) + ' · ' + esc(s.cron) + ' · ' + esc(s.timezone) + '</div></div>' +
+    '<div class="rt">' +
+    '<span class="badge ' + (s.enabled ? 'ok' : 'denied') + '">' + (s.enabled ? 'active' : 'paused') + '</span>' +
+    '<button class="btn ghost" style="padding:5px 12px;font-size:12px" data-sc-toggle="' + esc(s.id) + '" data-enabled="' + s.enabled + '">' + (s.enabled ? 'Pause' : 'Resume') + '</button>' +
+    '<button class="btn danger" style="padding:5px 12px;font-size:12px" data-sc-del="' + esc(s.id) + '">Delete</button>' +
+    '</div></div>'
+  )).join('');
+  el.querySelectorAll('[data-sc-toggle]').forEach(b => b.onclick = async () => {
+    const op = b.getAttribute('data-enabled') === 'true' ? 'pause' : 'resume';
+    const r2 = await api('POST', '/schedules/' + b.getAttribute('data-sc-toggle') + '/' + op);
+    if (r2.status === 200) { toast(op === 'pause' ? 'Schedule paused.' : 'Schedule resumed.'); loadSchedules(); }
+    else toast((r2.json && r2.json.error) || 'Schedule ' + op + ' failed.', true);
+  });
+  el.querySelectorAll('[data-sc-del]').forEach(b => b.onclick = async () => {
+    const r2 = await api('DELETE', '/schedules/' + b.getAttribute('data-sc-del'));
+    if (r2.status === 200) { toast('Schedule deleted.'); loadSchedules(); }
+    else toast((r2.json && r2.json.error) || 'Could not delete the schedule.', true);
+  });
+}
+async function createSchedule() {
+  const name = document.getElementById('sc-name').value.trim();
+  const agent_name = document.getElementById('sc-agent').value;
+  const task_template = document.getElementById('sc-task').value.trim();
+  const cron = document.getElementById('sc-cron').value.trim();
+  const timezone = document.getElementById('sc-tz').value.trim();
+  if (!name) return toast('Give the schedule a name.', true);
+  if (!agent_name) return toast('Pick an agent.', true);
+  if (!task_template) return toast('Write a task template.', true);
+  if (!cron) return toast('Set a cron expression (or use a preset).', true);
+  const btn = document.getElementById('sc-create'); btn.disabled = true;
+  try {
+    const body = { name, agent_name, task_template, cron };
+    if (timezone) body.timezone = timezone;
+    const r = await api('POST', '/schedules', body);
+    if (r.status === 201) {
+      toast('Schedule "' + r.json.name + '" created — overlap policy SKIP.');
+      document.getElementById('sc-name').value = ''; document.getElementById('sc-task').value = ''; document.getElementById('sc-cron').value = '';
+      loadSchedules();
+    } else {
+      toast((r.json && (r.json.detail || r.json.error)) || 'Could not create the schedule.', true);
+    }
+  } finally { btn.disabled = false; }
+}
+
 /* ---------------- HISTORY view ---------------- */
 async function loadRuns() {
   const r = await api('GET', '/runs'); const runs = (r.json && r.json.runs) || [];
@@ -676,7 +865,9 @@ async function loadRuns() {
     '<div class="listrow clickable" data-run="' + esc(run.id) + '">' +
     '<div><div class="title">' + esc((run.task || '').slice(0, 90)) + ((run.task || '').length > 90 ? '…' : '') + '</div>' +
     '<div class="sub">' + esc(run.agent_name || '') + ' · ' + esc(run.id.slice(0, 8)) + '</div></div>' +
-    '<div class="rt">' + (run.tainted ? '<span class="badge taint">tainted</span>' : '') +
+    '<div class="rt">' +
+    '<span class="badge trig-' + esc(run.trigger_type || 'api') + '">' + esc(run.trigger_type || 'api') + '</span>' +
+    (run.tainted ? '<span class="badge taint">tainted</span>' : '') +
     '<span class="badge ' + (['completed'].includes(run.status) ? 'ok' : ['failed','capped'].includes(run.status) ? 'error' : '') + '">' + esc(run.status) + '</span></div></div>'
   )).join('');
   el.querySelectorAll('[data-run]').forEach(rw => rw.onclick = () => openRun(rw.getAttribute('data-run')));
@@ -684,10 +875,11 @@ async function loadRuns() {
 
 /* ---------------- navigation ---------------- */
 function show(view) {
-  for (const v of ['run','build','history']) document.getElementById('view-' + v).classList.toggle('hidden', v !== view);
+  for (const v of ['run','build','triggers','history']) document.getElementById('view-' + v).classList.toggle('hidden', v !== view);
   document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('active', b.getAttribute('data-view') === view));
   if (view === 'history') loadRuns();
   if (view === 'build') renderToolPicker();
+  if (view === 'triggers') loadTriggers();
 }
 
 /* ---------------- wire up ---------------- */
@@ -697,6 +889,9 @@ document.getElementById('switch-key').onclick = () => disconnect('');
 document.getElementById('nav').addEventListener('click', e => { const b = e.target.closest('button'); if (b) show(b.getAttribute('data-view')); });
 document.getElementById('run-start').onclick = startRun;
 document.getElementById('b-save').onclick = saveAgent;
+document.getElementById('wh-create').onclick = createWebhook;
+document.getElementById('sc-create').onclick = createSchedule;
+document.querySelectorAll('.presets [data-cron]').forEach(b => b.onclick = () => { document.getElementById('sc-cron').value = b.getAttribute('data-cron'); });
 
 if (S.key) connect(S.key); else disconnect('');
 </script>
